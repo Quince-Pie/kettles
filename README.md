@@ -24,10 +24,168 @@ Every kernel interface is encoded directly from primary-source Linux 6.18 UAPI h
   - Sets `TLS_RX_EXPECT_NO_PAD = 1` after `TLS_RX` to enable `rx_ctx->zc_capable = 1` zero-copy RX decryption into SUNRPC `ITER_BVEC` page vectors.
 - **Pluggable Sans-I/O TLS 1.3 Backends ([src/backends/](src/backends/))**:
   - `s2n` (default full RFC 9289 backend — `s2n-tls 1.7.12`, with `s2n_connection_wipe()` pool and `S2N_SELF_SERVICE_BLINDING`)
-  - `awslc` (fastest X.509-only backend — `AWS-LC 5.14.0`, lacks RFC 8446 raw external PSK)
+  - `awslc` (fastest X.509/mTLS backend — `AWS-LC 5.14.0`, negotiates `X25519MLKEM768` by default, lacks RFC 8446 raw external PSK)
   - `openssl` (`OpenSSL 3.5.9`, fastest external PSK backend)
   - `gnutls` (`GnuTLS 3.8.13`, direct `gnutls_record_get_state()` key/IV/seq extraction)
   - `mbedtls` (`mbedTLS 3.6.7`, smallest memory & library footprint)
+
+## Using on NixOS
+
+### Requirements
+
+- **Linux 6.18+** kernel (`boot.kernelModules = [ "tls" ];`; the `handshake` Generic Netlink family is built in).
+- **`nixos-unstable` / `nixpkgs-unstable`** for the `kettles` flake input (`glibc >= 2.43` for C23 `<stdlib.h>` / `<string.h>` functions and `aws-lc 5.x`). Hosts on stable NixOS (e.g. `nixos-26.05`) can follow `nixpkgs-unstable` just for `kettles`.
+
+### 1. Add the flake input
+
+```nix
+{
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    kettles = {
+      url = "github:Quince-Pie/kettles";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
+  };
+}
+```
+
+Available packages under `kettles.packages.${system}`:
+
+| Package | Best for | External PSK | Default PQ KEX |
+|---|---|---|---|
+| `kettles-awslc` | Fastest X.509 / mTLS, smallest fast-path RSS | No | `X25519MLKEM768` |
+| `kettles-s2n` (`default`) | Full RFC 9289 (X.509 + external PSK) | Yes | No (classical) |
+| `kettles-openssl` | Full RFC 9289 + fastest external PSK | Yes | `X25519MLKEM768` |
+| `kettles-gnutls` | GnuTLS deployments | Yes | No (classical) |
+| `kettles-mbedtls` | Smallest memory footprint | Yes | No (classical) |
+
+### 2. Configure the NixOS service
+
+`kettles` is role-scoped: configure `[client]` on NFS clients, `[server]` on NFS servers, or both on dual-role hosts. Store-backed CA bundles and certificates can be referenced directly from `/nix/store`; keep private keys outside the Nix store (e.g. via `agenix`, `sops-nix`, or systemd credentials).
+
+```nix
+{
+  lib,
+  pkgs,
+  kettles,
+  ...
+}:
+let
+  kettlesPkg = kettles.packages.${pkgs.stdenv.hostPlatform.system}.kettles-awslc;
+  ini = pkgs.formats.ini { };
+
+  # Client example (use `server = { ... };` on an NFS server, or both).
+  configFile = ini.generate "kettles.conf" {
+    debug.loglevel = 1;
+    client = {
+      "x509.truststore" = "${./pki/storage-ca.pem}";
+      "x509.certificate" = "${./pki/client.pem}";
+      "x509.private_key" = "/run/secrets/nfs-tls.key";
+    };
+    # Optional [engine] overrides (defaults: expect_no_pad = true,
+    # require_alpn_sunrpc = true, max_conns = 128, timeout_ms = 10000).
+  };
+in
+{
+  boot.kernelModules = [ "tls" ];
+  environment.etc."kettles/config".source = configFile;
+
+  systemd.services.kettles = {
+    description = "io_uring kTLS handshake daemon for NFSv4";
+    unitConfig.DefaultDependencies = false;
+    wantedBy = [
+      "remote-fs.target"
+      "multi-user.target"
+    ];
+    before = [
+      "remote-fs-pre.target"
+      "nfs-server.service"
+      "shutdown.target"
+    ];
+    # Add your secret-decryption unit here if provisioning private_key at boot.
+    after = [ "local-fs.target" ];
+    conflicts = [ "shutdown.target" ];
+    reloadTriggers = [ configFile ];
+    serviceConfig = {
+      Type = "exec";
+      ExecStart = "${lib.getExe kettlesPkg} --config /etc/kettles/config";
+      ExecReload = "${lib.getExe' pkgs.coreutils "kill"} -HUP $MAINPID";
+      Restart = "on-failure";
+      UMask = "0077";
+      CapabilityBoundingSet = [ "CAP_NET_ADMIN" ];
+      NoNewPrivileges = true;
+      ProtectSystem = "strict";
+      ProtectHome = true;
+      PrivateTmp = true;
+      PrivateDevices = true;
+      ProtectKernelTunables = true;
+      ProtectKernelModules = true;
+      ProtectKernelLogs = true;
+      ProtectControlGroups = true;
+      ProtectClock = true;
+      ProtectHostname = true;
+      ProtectProc = "invisible";
+      ProcSubset = "pid";
+      RestrictAddressFamilies = [ "AF_NETLINK" ];
+      IPAddressDeny = "any";
+      RestrictNamespaces = true;
+      RestrictRealtime = true;
+      RestrictSUIDSGID = true;
+      LockPersonality = true;
+      MemoryDenyWriteExecute = true;
+      SystemCallArchitectures = "native";
+      SystemCallFilter = [
+        "@system-service"
+        "~@privileged @resources"
+      ];
+    };
+  };
+}
+```
+
+### 3. Enable RPC-with-TLS on NFSv4.2 exports and mounts
+
+Server:
+```nix
+services.nfs.server = {
+  enable = true;
+  exports = ''
+    /export 10.0.1.2(rw,fsid=0,no_subtree_check,xprtsec=mtls)
+  '';
+};
+```
+
+Client:
+```nix
+fileSystems."/mnt/data" = {
+  device = "10.0.1.3:/data";
+  fsType = "nfs";
+  options = [
+    "nfsvers=4.2"
+    "proto=tcp"
+    "xprtsec=mtls"
+    "nconnect=8"
+    "_netdev"
+  ];
+};
+```
+
+### 4. Verify live handshakes and kTLS state
+
+```sh
+# Handshake outcomes, negotiated cipher, and key-exchange group
+journalctl -u kettles -n 30 --no-pager
+
+# Confirm TLS 1.3 kTLS + in-place RX decryption (no_pad_rx) on active NFS sockets
+ss -tieH 'dport = :2049'    # on client (use 'sport = :2049' on server)
+
+# Confirm zero kTLS decryption/padding violations
+grep -E '^Tls(CurrTxSw|CurrRxSw|DecryptError|DecryptRetry|RxNoPadViolation)' /proc/net/tls_stat
+
+# Live config/certificate reload without dropping in-flight handshakes
+sudo systemctl reload kettles
+```
 
 ## Build, Test & Static Analysis
 
@@ -63,7 +221,7 @@ nix develop --command ./scripts/qemu-linux618.sh bench
 - **40 consecutive real NFSv4.2 mount+umount cycles** (20 `xprtsec=tls` + 20 `xprtsec=mtls`): `accepted=80 ok=80 fail=0 timeout=0 enters=332 sqes=1004 cqes=442` (`4.15` `io_uring_enter` syscalls per kernel handshake; 56% of SQEs skipped via `IOSQE_CQE_SKIP_SUCCESS`).
 - **256 MiB bulk NFSv4.2 kTLS data path (`localio_enabled=N`)**: steady-state warmed `nopad_on` reps write `91–133 ms` (~1.9–2.8 GiB/s), read `141–155 ms` (~1.65–1.82 GiB/s), `TlsDecryptError=0`, `TlsDecryptRetry=0`, `TlsRxNoPadViolation=0`, `TlsCurrTxSw=0`, `TlsCurrRxSw=0`.
 
-#### 2. 5-Way TLS Backend Shootout under Raw Linux 6.18 `io_uring` (Post-AlphaEvolve)
+#### 2. 5-Way TLS Backend Shootout under Raw Linux 6.18 `io_uring`
 *(Median of 3 repetitions × 256 loopback TCP+kTLS handshake pairs; ECDSA P-256; `ktls_verified=true` on 100% of pairs; true end-to-end client+server pair completion latency)*
 
 | Backend | `tls` C=1 (hs/s / p50 µs) | `tls` C=16 (hs/s) | `mtls` C=1 (hs/s / p50 µs) | `mtls` C=16 (hs/s) | `psk` C=1 (hs/s / p50 µs) | `psk` C=16 (hs/s) | Peak RSS (C=1 / C=16) | Shared Libs | Ext. PSK |
@@ -74,7 +232,7 @@ nix develop --command ./scripts/qemu-linux618.sh bench
 | **GnuTLS 3.8.13** | 1,398.3 (713.8) | 1,485.8 | 937.2 (1,060.8) | 981.4 | 3,099.6 (307.6) | 3,237.1 | 6.9 / 7.6 MiB | 14 | Yes |
 | **mbedTLS 3.6.7** | 497.2 (2,001.8) | 508.6 | 324.2 (3,076.2) | 329.7 | 1,069.1 (931.5) | 1,090.3 | **3.1 / 4.7 MiB** | **6** | Yes |
 
-#### 3. Raw Linux 6.18 `io_uring` vs Matched-Semantics `epoll` + POSIX (Post-AlphaEvolve)
+#### 3. Raw Linux 6.18 `io_uring` vs Matched-Semantics `epoll` + POSIX
 *(Median of 3 repetitions × 256 pairs; true end-to-end pair completion)*
 
 | Workload | `io_uring_618` hs/s | `epoll_posix` hs/s | `io_uring_618` p50 / p99 µs | `epoll_posix` p50 / p99 µs | Syscalls/pair (`uring` vs `epoll`) |
@@ -89,14 +247,8 @@ nix develop --command ./scripts/qemu-linux618.sh bench
 | `s2n-tls` `tls` C=16 | **2,477.9** | 2,426.7 | **5,893** / **7,297** | 6,420 / 7,845 | **0.25** vs 24.19 (**96.8×**) |
 | `s2n-tls` `psk` C=64 | **3,398.4** | 3,125.4 | **15,317** / **20,878** | 16,321 / 22,711 | **0.06** vs 24.05 (**385×**) |
 
-#### 4. AlphaEvolve Superoptimization & Tracy v0.15.0 Impact Summary
-A 40-generation multi-island **Neon + Carbon** AlphaEvolve optimization pass plus Tracy-guided `s2n-tls`/`aws-lc` connection-wrapper & PSK-object pooling (comparing [results/linux-6.18.60-baseline](results/linux-6.18.60-baseline) against [results/linux-6.18.60](results/linux-6.18.60)) improved:
-- **TLS 1.3 KDF + keylog** (`micro_bench`, 40k unique secrets, bit-exact FNV-1a): `323.4k → 1.623M ops/s` (**5.02×**); Tracy `kdf_derive_ktls_blob`: `1,500 ns → 106 ns/call` (**14.1×**); `kdf_parse_nss_keylog_line`: `138 ns → 45 ns/call` (**3.07×**).
-- **Linux 6.18 `io_uring_enter` syscalls/pair**: `C=1`: `5.00 → 4.00` (**1.25×**); `C=16`: `0.56 → 0.25` (**2.25×**, **96.8×** fewer than `epoll`); `C=64`: `0.38 → 0.0625` (**6.00×**, **385×** fewer than `epoll`).
-- **Real Linux 6.18.60 KVM end-to-end kTLS handshake throughput**: `s2n-tls tls C=16`: **+26.6%** (`2,101 → 2,661 hs/s`, p99 `-47.9%`); `s2n-tls psk C=1`: **+21.4%** (`2,784 → 3,378 hs/s`); `s2n-tls psk C=16`: **+17.1%** (`3,270 → 3,829 hs/s`); `openssl psk C=1`: **+10.3%** (`3,247 → 3,581 hs/s`); `aws-lc mtls C=64`: **+3.6%** (`2,772 → 2,872 hs/s`).
-
 ## Material Limits
 
 - **Linux 6.18 SUNRPC `KeyUpdate`**: Linux 6.18 `net/handshake` and `net/sunrpc` do not yet support post-handshake TLS 1.3 `KeyUpdate` rekeying; peers sending `KeyUpdate` trigger `-EKEYEXPIRED` on the client or connection drop on NFSD.
 - **`AWS-LC` external PSK**: `aws-lc 5.14.0` does not expose RFC 8446 raw external PSK APIs (`supports_external_psk = false`); select `TLS_BACKEND=s2n` (default) or `openssl` when PSK is required.
-- **Single-connection loopback C=1**: on modern non-KPTI CPUs where raw syscalls cost ~100–250 ns and ECDSA crypto dominates (~90% of wall time), unbatched `C=1` `io_uring` now matches `epoll` on `aws-lc` p50/p99 (`237 / 291 µs` vs `238 / 298 µs`) at 6.75× fewer syscalls (`4.00` vs `27.00`), while decisively winning throughput, tail latency, and syscall count (**96.8×–385×** fewer syscalls) under concurrency (`C=16`, `C=64`).
+- **Single-connection loopback C=1**: on modern non-KPTI CPUs where raw syscalls cost ~100–250 ns and ECDSA crypto dominates (~90% of wall time), unbatched `C=1` `io_uring` matches `epoll` on `aws-lc` p50/p99 (`237 / 291 µs` vs `238 / 298 µs`) at 6.75× fewer syscalls (`4.00` vs `27.00`), while decisively winning throughput, tail latency, and syscall count (**96.8×–385×** fewer syscalls) under concurrency (`C=16`, `C=64`).
