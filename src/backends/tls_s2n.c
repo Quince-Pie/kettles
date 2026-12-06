@@ -453,17 +453,25 @@ static int s2n_ctx_create(const struct TlsBackendConfig cfg[restrict static 1],
         return rc;
     }
 
+    bool has_client_cfg =
+        (cfg->client_truststore != nullptr && cfg->client_truststore[0] != '\0') ||
+        (cfg->client_cert != nullptr && cfg->client_cert[0] != '\0');
+    bool has_server_cfg = (cfg->server_cert != nullptr && cfg->server_privkey != nullptr &&
+                           cfg->server_cert[0] != '\0' && cfg->server_privkey[0] != '\0');
+
     /* 1. Client X.509 server-auth config (xprtsec=tls) */
-    ctx->client_anon_cfg = s2n_config_new_minimal();
-    if (ctx->client_anon_cfg == nullptr) {
-        s2n_ctx_destroy(ctx);
-        return -ENOMEM;
-    }
-    rc = configure_s2n_base(ctx->client_anon_cfg, cfg->client_truststore, &ctx->client_crl_bind,
-                            cfg->require_alpn_sunrpc);
-    if (rc != 0) {
-        s2n_ctx_destroy(ctx);
-        return rc;
+    if (has_client_cfg || !has_server_cfg) {
+        ctx->client_anon_cfg = s2n_config_new_minimal();
+        if (ctx->client_anon_cfg == nullptr) {
+            s2n_ctx_destroy(ctx);
+            return -ENOMEM;
+        }
+        rc = configure_s2n_base(ctx->client_anon_cfg, cfg->client_truststore, &ctx->client_crl_bind,
+                                cfg->require_alpn_sunrpc);
+        if (rc != 0) {
+            s2n_ctx_destroy(ctx);
+            return rc;
+        }
     }
 
     /* 2. Client mTLS config (xprtsec=mtls) when default client cert+key provided */
@@ -746,6 +754,10 @@ static int s2n_conn_create(struct TlsBackendCtx *ctx,
             }
             use_cfg = ctx->client_mtls_cfg;
         } else {
+            if (ctx->client_anon_cfg == nullptr) {
+                err = -ENOKEY;
+                goto fail;
+            }
             use_cfg = ctx->client_anon_cfg;
         }
     }
@@ -850,6 +862,7 @@ static enum TlsStepStatus s2n_conn_step(struct TlsBackendConn *c,
             TracyCZoneEnd(zone);
             return (blocked == S2N_BLOCKED_ON_WRITE) ? TLS_STEP_WANT_WRITE : TLS_STEP_WANT_READ;
         }
+        res->error_detail = s2n_strerror(s2n_errno, "EN");
         res->positive_errno = (etype == S2N_ERR_T_IO) ? EIO : EACCES;
         TracyCZoneEnd(zone);
         return TLS_STEP_ERROR;
@@ -857,6 +870,7 @@ static enum TlsStepStatus s2n_conn_step(struct TlsBackendConn *c,
 
     /* Enforce RFC 9289 TLS 1.3 strictly */
     if (s2n_connection_get_actual_protocol_version(c->conn) != S2N_TLS13) {
+        res->error_detail = "TLS 1.3 required";
         res->positive_errno = EACCES;
         TracyCZoneEnd(zone);
         return TLS_STEP_ERROR;
@@ -865,6 +879,7 @@ static enum TlsStepStatus s2n_conn_step(struct TlsBackendConn *c,
     if (c->ctx->require_alpn_sunrpc) {
         const char *alpn = s2n_get_application_protocol(c->conn);
         if (alpn == nullptr || strcmp(alpn, KETTLES_ALPN_SUNRPC) != 0) {
+            res->error_detail = "ALPN sunrpc required";
             res->positive_errno = EACCES;
             TracyCZoneEnd(zone);
             return TLS_STEP_ERROR;
@@ -874,12 +889,17 @@ static enum TlsStepStatus s2n_conn_step(struct TlsBackendConn *c,
     uint8_t iana0 = 0;
     uint8_t iana1 = 0;
     if (s2n_connection_get_cipher_iana_value(c->conn, &iana0, &iana1) != S2N_SUCCESS) {
+        res->error_detail = "no negotiated cipher";
         res->positive_errno = EIO;
         TracyCZoneEnd(zone);
         return TLS_STEP_ERROR;
     }
     enum Tls13CipherSuite suite = (enum Tls13CipherSuite)(((uint16_t)iana0 << 8) | (uint16_t)iana1);
     res->cipher_suite = suite;
+    const char *kex_name = nullptr;
+    if (s2n_connection_get_key_exchange_group(c->conn, &kex_name) == S2N_SUCCESS) {
+        res->kex_group = kex_name;
+    }
 
     if (!c->secrets.has_client_secret || !c->secrets.has_server_secret) {
         res->positive_errno = EIO;

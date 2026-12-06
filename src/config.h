@@ -56,7 +56,7 @@ struct KettlesConfig {
 
 void kettles_config_init_defaults(struct KettlesConfig cfg[restrict static 1]);
 
-/* Load INI-style config file ([debug], [authenticate.client], [authenticate.server], [engine]). */
+/* Load INI-style config file ([debug], [client], [server], [engine]). */
 [[nodiscard]] int kettles_config_load_file(const char *path,
                                            struct KettlesConfig cfg[restrict static 1]);
 

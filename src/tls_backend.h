@@ -94,6 +94,8 @@ struct TlsHandshakeParams {
 struct TlsHandshakeResult {
     struct KtlsCryptoBlob tx_blob;
     struct KtlsCryptoBlob rx_blob;
+    const char *kex_group;    /* static/backend-owned group name (nullable) */
+    const char *error_detail; /* static/backend-owned error string (nullable) */
     enum Tls13CipherSuite cipher_suite;
     uint32_t positive_errno;     /* 0 on success; EACCES/ENOKEY/EIO on error */
     uint32_t matched_psk_serial; /* non-zero if PSK authenticated */

@@ -177,10 +177,19 @@ static int gnutls_ctx_create(const struct TlsBackendConfig cfg[restrict static 1
         return -EINVAL;
     }
 
-    if (gnutls_certificate_allocate_credentials(&ctx->client_anon_cred) < 0 ||
-        load_trust_and_crl(ctx->client_anon_cred, cfg->client_truststore, cfg->client_crl) != 0) {
-        gnutls_ctx_destroy(ctx);
-        return -ENOENT;
+    bool has_client_cfg =
+        (cfg->client_truststore != nullptr && cfg->client_truststore[0] != '\0') ||
+        (cfg->client_cert != nullptr && cfg->client_cert[0] != '\0');
+    bool has_server_cfg = (cfg->server_cert != nullptr && cfg->server_privkey != nullptr &&
+                           cfg->server_cert[0] != '\0' && cfg->server_privkey[0] != '\0');
+
+    if (has_client_cfg || !has_server_cfg) {
+        if (gnutls_certificate_allocate_credentials(&ctx->client_anon_cred) < 0 ||
+            load_trust_and_crl(ctx->client_anon_cred, cfg->client_truststore, cfg->client_crl) !=
+                0) {
+            gnutls_ctx_destroy(ctx);
+            return -ENOENT;
+        }
     }
 
     if (cfg->client_cert != nullptr && cfg->client_privkey != nullptr &&
@@ -356,6 +365,9 @@ static int gnutls_conn_create(struct TlsBackendCtx *ctx,
                     return -ENOKEY;
                 }
                 use_cred = ctx->client_mtls_cred;
+            } else if (use_cred == nullptr) {
+                gnutls_conn_destroy(c);
+                return -ENOKEY;
             }
 
             if (gnutls_credentials_set(c->session, GNUTLS_CRD_CERTIFICATE, use_cred) < 0) {
@@ -430,12 +442,14 @@ static enum TlsStepStatus gnutls_conn_step(struct TlsBackendConn *c,
             TracyCZoneEnd(zone);
             return dir == 1 ? TLS_STEP_WANT_WRITE : TLS_STEP_WANT_READ;
         }
+        res->error_detail = gnutls_strerror(rc);
         res->positive_errno = EACCES;
         TracyCZoneEnd(zone);
         return TLS_STEP_ERROR;
     }
 
     if (gnutls_protocol_get_version(c->session) != GNUTLS_TLS1_3) {
+        res->error_detail = "TLS 1.3 required";
         res->positive_errno = EACCES;
         TracyCZoneEnd(zone);
         return TLS_STEP_ERROR;
@@ -447,8 +461,16 @@ static enum TlsStepStatus gnutls_conn_step(struct TlsBackendConn *c,
         const gnutls_datum_t *cert_list = gnutls_certificate_get_peers(c->session, &cert_list_size);
         if (cert_list != nullptr && cert_list_size > 0) {
             unsigned int vstatus = 0;
-            if (gnutls_certificate_verify_peers3(c->session, nullptr, &vstatus) < 0 ||
+            gnutls_typed_vdata_st vdata = {
+                .type = GNUTLS_DT_KEY_PURPOSE_OID,
+                .data = (unsigned char *)(uintptr_t)GNUTLS_KP_TLS_WWW_CLIENT,
+                .size = 0,
+            };
+            if (gnutls_certificate_verify_peers(c->session, &vdata, 1, &vstatus) < 0 ||
                 vstatus != 0) {
+                res->error_detail = (vstatus & GNUTLS_CERT_PURPOSE_MISMATCH) != 0U
+                                        ? "unsupported certificate purpose"
+                                        : "certificate verification failed";
                 res->positive_errno = EACCES;
                 TracyCZoneEnd(zone);
                 return TLS_STEP_ERROR;
@@ -466,11 +488,14 @@ static enum TlsStepStatus gnutls_conn_step(struct TlsBackendConn *c,
 
     enum Tls13CipherSuite suite = map_gnutls_cipher(gnutls_cipher_get(c->session));
     if (suite == TLS13_CS_UNKNOWN) {
+        res->error_detail = "unsupported cipher suite";
         res->positive_errno = EOPNOTSUPP;
         TracyCZoneEnd(zone);
         return TLS_STEP_ERROR;
     }
     res->cipher_suite = suite;
+    gnutls_group_t grp = gnutls_group_get(c->session);
+    res->kex_group = grp != GNUTLS_GROUP_INVALID ? gnutls_group_get_name(grp) : nullptr;
 
     /* Extract ready-derived key, 12-byte IV, and exact sequence numbers directly! */
     gnutls_datum_t tx_mac = {};

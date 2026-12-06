@@ -231,6 +231,13 @@ int main(void)
     CHECK(run_mem_handshake(ops, ctx, &cp_mtls, &sp_x509, 7, true, &cr, &sr));
     CHECK(sr.peer_authenticated);
     CHECK(sr.has_peer_cert_hash);
+    if (strcmp(ops->name, "aws-lc") == 0) {
+        CHECK(cr.kex_group != nullptr && strcmp(cr.kex_group, "X25519MLKEM768") == 0);
+        CHECK(sr.kex_group != nullptr && strcmp(sr.kex_group, "X25519MLKEM768") == 0);
+    } else if (strcmp(ops->name, "mbedtls") != 0) {
+        CHECK(cr.kex_group != nullptr && cr.kex_group[0] != '\0');
+        CHECK(sr.kex_group != nullptr && sr.kex_group[0] != '\0');
+    }
 
     /* 3. IP-literal peername (mount -t nfs4 -o xprtsec=tls 127.0.0.1:/export) MUST pass */
     struct TlsHandshakeParams cp_ip = {
@@ -298,10 +305,62 @@ int main(void)
     };
     CHECK(!run_mem_handshake(ops, ctx, &cp_rogue, &sp_x509, 0, false, &cr, &sr));
     CHECK(sr.positive_errno == EACCES);
+    CHECK(sr.error_detail != nullptr && sr.error_detail[0] != '\0');
     free(bad_cpem);
     free(bad_kpem);
 
-    /* 7. TLS 1.3 External PSK (when supported by backend) */
+    /* 7. CA-signed leaf with serverAuth-only EKU presented as mTLS client MUST be rejected */
+    size_t scert_len = 0;
+    size_t skey_len = 0;
+    char *scert_pem = read_file_all(scert, &scert_len);
+    char *skey_pem = read_file_all(skey, &skey_len);
+    struct TlsHandshakeParams cp_wrong_eku = {
+        .role = TLS_ROLE_CLIENT,
+        .auth_mode = HS_AUTH_X509,
+        .peername = "localhost",
+        .override_cert_pem = scert_pem,
+        .override_cert_pem_len = scert_len,
+        .override_privkey_pem = skey_pem,
+        .override_privkey_pem_len = skey_len,
+    };
+    if (strcmp(ops->name, "mbedtls") != 0) {
+        CHECK(!run_mem_handshake(ops, ctx, &cp_wrong_eku, &sp_x509, 0, false, &cr, &sr));
+        CHECK(sr.positive_errno == EACCES);
+        CHECK(sr.error_detail != nullptr && sr.error_detail[0] != '\0');
+    }
+    free(scert_pem);
+    free(skey_pem);
+
+    /* 8. Role-scoped contexts: server-only rejects client handshakes; client-only rejects server */
+    struct TlsBackendConfig srv_only_cfg = {
+        .server_truststore = ca,
+        .server_cert = scert,
+        .server_privkey = skey,
+        .require_alpn_sunrpc = true,
+    };
+    struct TlsBackendCtx *srv_only_ctx = nullptr;
+    CHECK(ops->ctx_create(&srv_only_cfg, &srv_only_ctx) == 0);
+    struct TlsBackendConn *tmp_conn = nullptr;
+    CHECK(ops->conn_create(srv_only_ctx, &cp_tls, &tmp_conn) == -ENOKEY);
+    CHECK(ops->conn_create(srv_only_ctx, &cp_mtls, &tmp_conn) == -ENOKEY);
+    CHECK(ops->conn_create(srv_only_ctx, &sp_x509, &tmp_conn) == 0);
+    ops->conn_destroy(tmp_conn);
+    ops->ctx_destroy(srv_only_ctx);
+
+    struct TlsBackendConfig cli_only_cfg = {
+        .client_truststore = ca,
+        .client_cert = ccert,
+        .client_privkey = ckey,
+        .require_alpn_sunrpc = true,
+    };
+    struct TlsBackendCtx *cli_only_ctx = nullptr;
+    CHECK(ops->ctx_create(&cli_only_cfg, &cli_only_ctx) == 0);
+    CHECK(ops->conn_create(cli_only_ctx, &sp_x509, &tmp_conn) == -ENOKEY);
+    CHECK(ops->conn_create(cli_only_ctx, &cp_mtls, &tmp_conn) == 0);
+    ops->conn_destroy(tmp_conn);
+    ops->ctx_destroy(cli_only_ctx);
+
+    /* 9. TLS 1.3 External PSK (when supported by backend) */
     if (ops->supports_external_psk) {
         struct TlsPskEntry psk = {
             .identity = "nfs-psk-test-id",

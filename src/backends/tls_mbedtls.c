@@ -35,6 +35,7 @@ struct TlsBackendCtx {
     mbedtls_ssl_config client_anon_conf;
     mbedtls_ssl_config client_mtls_conf;
     mbedtls_ssl_config server_conf;
+    bool has_client_anon_conf;
     bool has_client_mtls_conf;
     bool has_server_conf;
 
@@ -246,15 +247,25 @@ static int mbed_ctx_create(const struct TlsBackendConfig cfg[restrict static 1],
         ctx->has_client_crl = true;
     }
 
-    int rc = configure_mbed_base(&ctx->client_anon_conf, ctx, MBEDTLS_SSL_IS_CLIENT,
+    bool has_client_cfg =
+        (cfg->client_truststore != nullptr && cfg->client_truststore[0] != '\0') ||
+        (cfg->client_cert != nullptr && cfg->client_cert[0] != '\0');
+    bool has_server_cfg = (cfg->server_cert != nullptr && cfg->server_privkey != nullptr &&
+                           cfg->server_cert[0] != '\0' && cfg->server_privkey[0] != '\0');
+    int rc = 0;
+
+    if (has_client_cfg || !has_server_cfg) {
+        rc = configure_mbed_base(&ctx->client_anon_conf, ctx, MBEDTLS_SSL_IS_CLIENT,
                                  MBEDTLS_SSL_VERIFY_REQUIRED);
-    if (rc != 0) {
-        mbed_ctx_destroy(ctx);
-        return rc;
-    }
-    if (ctx->has_client_ca) {
-        mbedtls_ssl_conf_ca_chain(&ctx->client_anon_conf, &ctx->client_ca,
-                                  ctx->has_client_crl ? &ctx->client_crl : nullptr);
+        if (rc != 0) {
+            mbed_ctx_destroy(ctx);
+            return rc;
+        }
+        if (ctx->has_client_ca) {
+            mbedtls_ssl_conf_ca_chain(&ctx->client_anon_conf, &ctx->client_ca,
+                                      ctx->has_client_crl ? &ctx->client_crl : nullptr);
+        }
+        ctx->has_client_anon_conf = true;
     }
 
     if (cfg->client_cert != nullptr && cfg->client_privkey != nullptr &&
@@ -427,6 +438,10 @@ static int mbed_conn_create(struct TlsBackendCtx *ctx,
         }
         use_conf = &ctx->client_mtls_conf;
     } else {
+        if (!ctx->has_client_anon_conf) {
+            mbed_conn_destroy(c);
+            return -ENOKEY;
+        }
         use_conf = &ctx->client_anon_conf;
     }
 
@@ -472,12 +487,14 @@ static enum TlsStepStatus mbed_conn_step(struct TlsBackendConn *c,
             TracyCZoneEnd(zone);
             return TLS_STEP_WANT_WRITE;
         }
+        res->error_detail = "handshake failed";
         res->positive_errno = EACCES;
         TracyCZoneEnd(zone);
         return TLS_STEP_ERROR;
     }
 
     if (mbedtls_ssl_get_version_number(&c->ssl) != MBEDTLS_SSL_VERSION_TLS1_3) {
+        res->error_detail = "TLS 1.3 required";
         res->positive_errno = EACCES;
         TracyCZoneEnd(zone);
         return TLS_STEP_ERROR;
@@ -486,6 +503,7 @@ static enum TlsStepStatus mbed_conn_step(struct TlsBackendConn *c,
     if (c->ctx->require_alpn_sunrpc) {
         const char *alpn = mbedtls_ssl_get_alpn_protocol(&c->ssl);
         if (alpn == nullptr || strcmp(alpn, KETTLES_ALPN_SUNRPC) != 0) {
+            res->error_detail = "ALPN sunrpc required";
             res->positive_errno = EACCES;
             TracyCZoneEnd(zone);
             return TLS_STEP_ERROR;
@@ -498,6 +516,7 @@ static enum TlsStepStatus mbed_conn_step(struct TlsBackendConn *c,
         if (peer != nullptr) {
             uint32_t vflags = mbedtls_ssl_get_verify_result(&c->ssl);
             if (vflags != 0) {
+                res->error_detail = "certificate verification failed";
                 res->positive_errno = EACCES;
                 TracyCZoneEnd(zone);
                 return TLS_STEP_ERROR;

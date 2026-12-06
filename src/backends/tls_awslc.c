@@ -220,18 +220,27 @@ static int awslc_ctx_create(const struct TlsBackendConfig cfg[restrict static 1]
         return -ENOMEM;
     }
 
-    ctx->client_anon_ctx = SSL_CTX_new(TLS_client_method());
-    if (ctx->client_anon_ctx == nullptr) {
-        awslc_ctx_destroy(ctx);
-        return -ENOMEM;
-    }
-    int rc = configure_awslc_ctx(ctx->client_anon_ctx, ctx, false, cfg->client_truststore,
+    bool has_client_cfg =
+        (cfg->client_truststore != nullptr && cfg->client_truststore[0] != '\0') ||
+        (cfg->client_cert != nullptr && cfg->client_cert[0] != '\0');
+    bool has_server_cfg = (cfg->server_cert != nullptr && cfg->server_privkey != nullptr &&
+                           cfg->server_cert[0] != '\0' && cfg->server_privkey[0] != '\0');
+    int rc = 0;
+
+    if (has_client_cfg || !has_server_cfg) {
+        ctx->client_anon_ctx = SSL_CTX_new(TLS_client_method());
+        if (ctx->client_anon_ctx == nullptr) {
+            awslc_ctx_destroy(ctx);
+            return -ENOMEM;
+        }
+        rc = configure_awslc_ctx(ctx->client_anon_ctx, ctx, false, cfg->client_truststore,
                                  cfg->client_crl);
-    if (rc != 0) {
-        awslc_ctx_destroy(ctx);
-        return rc;
+        if (rc != 0) {
+            awslc_ctx_destroy(ctx);
+            return rc;
+        }
+        SSL_CTX_set_verify(ctx->client_anon_ctx, SSL_VERIFY_PEER, nullptr);
     }
-    SSL_CTX_set_verify(ctx->client_anon_ctx, SSL_VERIFY_PEER, nullptr);
 
     if (cfg->client_cert != nullptr && cfg->client_privkey != nullptr &&
         cfg->client_cert[0] != '\0' && cfg->client_privkey[0] != '\0') {
@@ -328,6 +337,10 @@ static int awslc_conn_create(struct TlsBackendCtx *ctx,
         }
         use_ctx = ctx->client_mtls_ctx;
     } else {
+        if (ctx->client_anon_ctx == nullptr) {
+            err = -ENOKEY;
+            goto fail;
+        }
         use_ctx = ctx->client_anon_ctx;
     }
 
@@ -432,12 +445,23 @@ static enum TlsStepStatus awslc_conn_step(struct TlsBackendConn *c,
             TracyCZoneEnd(zone);
             return TLS_STEP_WANT_WRITE;
         }
+        long vrc = SSL_get_verify_result(c->ssl);
+        if (vrc != X509_V_OK) {
+            res->error_detail = X509_verify_cert_error_string(vrc);
+        } else {
+            uint32_t e = ERR_peek_last_error();
+            if (e != 0U) {
+                res->error_detail = ERR_reason_error_string(e);
+            }
+        }
+        ERR_clear_error();
         res->positive_errno = (err == SSL_ERROR_SYSCALL) ? EIO : EACCES;
         TracyCZoneEnd(zone);
         return TLS_STEP_ERROR;
     }
 
     if (SSL_version(c->ssl) != TLS1_3_VERSION) {
+        res->error_detail = "TLS 1.3 required";
         res->positive_errno = EACCES;
         TracyCZoneEnd(zone);
         return TLS_STEP_ERROR;
@@ -449,6 +473,7 @@ static enum TlsStepStatus awslc_conn_step(struct TlsBackendConn *c,
         SSL_get0_alpn_selected(c->ssl, &alpn, &alpn_len);
         if (alpn == nullptr || alpn_len != sizeof(KETTLES_ALPN_SUNRPC) - 1U ||
             memcmp(alpn, KETTLES_ALPN_SUNRPC, alpn_len) != 0) {
+            res->error_detail = "ALPN sunrpc required";
             res->positive_errno = EACCES;
             TracyCZoneEnd(zone);
             return TLS_STEP_ERROR;
@@ -457,12 +482,15 @@ static enum TlsStepStatus awslc_conn_step(struct TlsBackendConn *c,
 
     const SSL_CIPHER *cipher = SSL_get_current_cipher(c->ssl);
     if (cipher == nullptr) {
+        res->error_detail = "no negotiated cipher";
         res->positive_errno = EIO;
         TracyCZoneEnd(zone);
         return TLS_STEP_ERROR;
     }
     enum Tls13CipherSuite suite = (enum Tls13CipherSuite)SSL_CIPHER_get_protocol_id(cipher);
     res->cipher_suite = suite;
+    uint16_t gid = SSL_get_group_id(c->ssl);
+    res->kex_group = gid != 0U ? SSL_get_group_name(gid) : nullptr;
 
     if (!c->secrets.has_client_secret || !c->secrets.has_server_secret) {
         res->positive_errno = EIO;

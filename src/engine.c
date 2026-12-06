@@ -103,6 +103,7 @@ enum RxMode : uint8_t {
 
 struct HandshakeSlot {
     alignas(KTLS_CACHE_LINE) struct TlsBackendConn *tls_conn;
+    struct TlsBackendCtx *slot_ctx;
     uint8_t *rx_buf;
     uint8_t *tx_buf;
 
@@ -111,6 +112,7 @@ struct HandshakeSlot {
 
     struct TlsHandshakeResult hs_res;
     uint8_t done_nl_buf[64];
+    char peername[64];
     uint32_t done_nl_len;
     uint32_t no_pad_val;
     char ulp_name[4]; /* "tls\0" */
@@ -137,10 +139,19 @@ struct HandshakeSlot {
     uint32_t bench_pair_idx;
 };
 
+struct RetiredTlsCtx {
+    struct TlsBackendCtx *ctx;
+    uint32_t refs;
+};
+
 struct DaemonEngine {
     struct Uring ring;
     const struct TlsBackendOps *tls_ops;
     struct TlsBackendCtx *tls_ctx;
+    struct RetiredTlsCtx *retired_ctxs;
+    size_t retired_count;
+    size_t retired_cap;
+    uint32_t tls_ctx_refs;
     struct HandshakeSlot *slots;
     uint8_t *io_slab;
     size_t io_slab_bytes;
@@ -337,6 +348,119 @@ static void free_slot_pool(struct DaemonEngine eng[restrict static 1])
     }
 }
 
+[[nodiscard]] static const char *cipher_suite_name(enum Tls13CipherSuite suite) KTLS_UNSEQUENCED
+{
+    switch (suite) {
+    case TLS13_CS_AES_128_GCM_SHA256:
+        return "TLS_AES_128_GCM_SHA256";
+    case TLS13_CS_AES_256_GCM_SHA384:
+        return "TLS_AES_256_GCM_SHA384";
+    case TLS13_CS_CHACHA20_POLY1305_SHA256:
+        return "TLS_CHACHA20_POLY1305_SHA256";
+    case TLS13_CS_AES_128_CCM_SHA256:
+        return "TLS_AES_128_CCM_SHA256";
+    default:
+        return "unknown";
+    }
+}
+
+[[nodiscard]] static const char *role_name(enum TlsRole role) KTLS_UNSEQUENCED
+{
+    return role == TLS_ROLE_SERVER ? "server" : "client";
+}
+
+[[nodiscard]] static const char *handshake_auth_name(const struct HandshakeSlot *s) KTLS_UNSEQUENCED
+{
+    if (s->hs_res.matched_psk_serial != 0U || s->auth_mode == HS_AUTH_PSK) {
+        return "psk";
+    }
+    if (s->role == TLS_ROLE_SERVER) {
+        return s->hs_res.peer_authenticated ? "mtls" : "tls";
+    }
+    return s->auth_mode == HS_AUTH_X509 ? "mtls" : "tls";
+}
+
+static void release_slot_ctx_ref(struct DaemonEngine eng[restrict static 1],
+                                 struct HandshakeSlot s[restrict static 1])
+{
+    struct TlsBackendCtx *ctx = s->slot_ctx;
+    if (ctx == nullptr) {
+        return;
+    }
+    s->slot_ctx = nullptr;
+    if (ctx == eng->tls_ctx) {
+        if (eng->tls_ctx_refs > 0U) {
+            eng->tls_ctx_refs--;
+        }
+        return;
+    }
+    for (size_t i = 0; i < eng->retired_count; ++i) {
+        if (eng->retired_ctxs[i].ctx == ctx) {
+            if (eng->retired_ctxs[i].refs > 0U) {
+                eng->retired_ctxs[i].refs--;
+            }
+            return;
+        }
+    }
+}
+
+static void reap_retired_ctxs(struct DaemonEngine eng[restrict static 1])
+{
+    size_t i = 0;
+    while (i < eng->retired_count) {
+        if (eng->retired_ctxs[i].refs == 0U) {
+            eng->tls_ops->ctx_destroy(eng->retired_ctxs[i].ctx);
+            eng->retired_ctxs[i] = eng->retired_ctxs[eng->retired_count - 1U];
+            eng->retired_count--;
+        } else {
+            i++;
+        }
+    }
+}
+
+static void destroy_all_retired_ctxs(struct DaemonEngine eng[restrict static 1])
+{
+    if (eng->retired_ctxs != nullptr) {
+        for (size_t i = 0; i < eng->retired_count; ++i) {
+            if (eng->retired_ctxs[i].ctx != nullptr) {
+                eng->tls_ops->ctx_destroy(eng->retired_ctxs[i].ctx);
+            }
+        }
+        free_sized(eng->retired_ctxs, eng->retired_cap * sizeof(*eng->retired_ctxs));
+        eng->retired_ctxs = nullptr;
+        eng->retired_count = 0;
+        eng->retired_cap = 0;
+    }
+}
+
+[[nodiscard]] static int retire_current_ctx(struct DaemonEngine eng[restrict static 1])
+{
+    if (eng->tls_ctx == nullptr) {
+        return 0;
+    }
+    if (eng->tls_ctx_refs == 0U) {
+        eng->tls_ops->ctx_destroy(eng->tls_ctx);
+        eng->tls_ctx = nullptr;
+        return 0;
+    }
+    if (eng->retired_count == eng->retired_cap) {
+        size_t new_cap = eng->retired_cap == 0U ? 4U : eng->retired_cap * 2U;
+        struct RetiredTlsCtx *grown = realloc(eng->retired_ctxs, new_cap * sizeof(*grown));
+        if (grown == nullptr) {
+            return -ENOMEM;
+        }
+        eng->retired_ctxs = grown;
+        eng->retired_cap = new_cap;
+    }
+    eng->retired_ctxs[eng->retired_count++] = (struct RetiredTlsCtx){
+        .ctx = eng->tls_ctx,
+        .refs = eng->tls_ctx_refs,
+    };
+    eng->tls_ctx = nullptr;
+    eng->tls_ctx_refs = 0U;
+    return 0;
+}
+
 [[nodiscard]] static struct HandshakeSlot *
 acquire_free_slot(struct DaemonEngine eng[restrict static 1], uint32_t out_idx[restrict static 1])
 {
@@ -347,6 +471,10 @@ acquire_free_slot(struct DaemonEngine eng[restrict static 1], uint32_t out_idx[r
     struct HandshakeSlot *s = &eng->slots[idx];
     s->gen++;
     s->tls_conn = nullptr;
+    s->slot_ctx = nullptr;
+    s->peername[0] = '\0';
+    s->hs_res.kex_group = nullptr;
+    s->hs_res.error_detail = nullptr;
     s->hs_res.cipher_suite = TLS13_CS_UNKNOWN;
     s->hs_res.positive_errno = 0;
     s->hs_res.peer_authenticated = false;
@@ -385,6 +513,7 @@ static void release_slot(struct DaemonEngine eng[restrict static 1],
     }
     kdf_wipe_blob(&s->hs_res.tx_blob);
     kdf_wipe_blob(&s->hs_res.rx_blob);
+    release_slot_ctx_ref(eng, s);
     s->sockfd = -1;
     s->recv_inflight = false;
     s->send_inflight = false;
@@ -422,10 +551,17 @@ static void submit_error_finalize(struct DaemonEngine eng[restrict static 1], ui
 {
     struct HandshakeSlot *s = &eng->slots[slot_idx];
     s->err_code = positive_errno != 0 ? positive_errno : EIO;
-    if (eng->cfg.log_level >= 2 && s->state != SLOT_CANCELING && s->state != SLOT_FINALIZING_ERR) {
-        fprintf(stderr, "[kettles] slot=%u fd=%d role=%u auth=%u fail err=%u (%s)\n", slot_idx,
-                s->sockfd, (unsigned)s->role, (unsigned)s->auth_mode, s->err_code,
-                strerror((int)s->err_code));
+    if (!s->is_bench_slot && eng->cfg.log_level >= 1 && s->state != SLOT_CANCELING &&
+        s->state != SLOT_FINALIZING_ERR) {
+        const char *peer = s->peername[0] != '\0' ? s->peername : "-";
+        if (s->hs_res.error_detail != nullptr && s->hs_res.error_detail[0] != '\0') {
+            fprintf(stderr, "[kettles] handshake fail: role=%s peer=%s err=%u (%s): %s\n",
+                    role_name(s->role), peer, s->err_code, strerror((int)s->err_code),
+                    s->hs_res.error_detail);
+        } else {
+            fprintf(stderr, "[kettles] handshake fail: role=%s peer=%s err=%u (%s)\n",
+                    role_name(s->role), peer, s->err_code, strerror((int)s->err_code));
+        }
         (void)fflush(stderr);
     }
 
@@ -845,6 +981,14 @@ static void start_accepted_handshake(struct DaemonEngine eng[restrict static 1],
     s->sockfd = acc->sockfd;
     s->role = (acc->msg_type == HS_MSG_TYPE_SERVERHELLO) ? TLS_ROLE_SERVER : TLS_ROLE_CLIENT;
     s->auth_mode = acc->auth_mode;
+    if (acc->has_peername && acc->peername[0] != '\0') {
+        size_t plen = strlen(acc->peername);
+        if (plen >= sizeof(s->peername)) {
+            plen = sizeof(s->peername) - 1U;
+        }
+        memcpy(s->peername, acc->peername, plen);
+        s->peername[plen] = '\0';
+    }
     if (eng->cfg.log_level >= 2) {
         fprintf(stderr, "[kettles] accept slot=%u fd=%d role=%u auth=%u peer='%s' cert=%d\n",
                 slot_idx, s->sockfd, (unsigned)s->role, (unsigned)s->auth_mode,
@@ -942,6 +1086,8 @@ static void start_accepted_handshake(struct DaemonEngine eng[restrict static 1],
         submit_error_finalize(eng, slot_idx, (uint32_t)(-rc));
         return;
     }
+    s->slot_ctx = eng->tls_ctx;
+    eng->tls_ctx_refs++;
 
     /* Kick off flight 1: client generates ClientHello; server arms PEEK for ClientHello */
     advance_handshake(eng, slot_idx);
@@ -1072,6 +1218,15 @@ static void handle_slot_cqe(struct DaemonEngine eng[restrict static 1],
             s->sockfd = -1;
             release_slot(eng, s);
         } else {
+            if (eng->cfg.log_level >= 1) {
+                const char *peer = s->peername[0] != '\0' ? s->peername : "-";
+                const char *grp = s->hs_res.kex_group != nullptr ? s->hs_res.kex_group : "-";
+                fprintf(stderr,
+                        "[kettles] handshake ok: role=%s peer=%s auth=%s cipher=%s group=%s\n",
+                        role_name(s->role), peer, handshake_auth_name(s),
+                        cipher_suite_name(s->hs_res.cipher_suite), grp);
+                (void)fflush(stderr);
+            }
             s->sockfd = -1;
             release_slot(eng, s);
         }
@@ -1456,7 +1611,7 @@ int kettles_run_daemon(const struct KettlesConfig cfg[restrict static 1])
                         } else if (msg.kind == GENL_MSG_ERROR) {
                             if (msg.error == -EAGAIN && eng.accept_inflight > 0) {
                                 eng.accept_inflight--;
-                            } else if (msg.error != 0 && cfg->log_level >= 2) {
+                            } else if (msg.error != 0 && eng.cfg.log_level >= 2) {
                                 fprintf(stderr, "[kettles] netlink error seq=%u err=%d (%s)\n",
                                         msg.seq, msg.error, strerror(-msg.error));
                             }
@@ -1493,42 +1648,69 @@ int kettles_run_daemon(const struct KettlesConfig cfg[restrict static 1])
             eng.tls_ops->conn_destroy(eng.deferred_conns[i]);
         }
         eng.deferred_count = 0;
+        reap_retired_ctxs(&eng);
 
         if (pbuf_dirty) {
             uring_pbuf_commit(&eng.nl_pbuf);
         }
 
-        if (eng.reload_requested && eng.cfg.config_path[0] != '\0') {
+        if (eng.reload_requested) {
             eng.reload_requested = false;
-            struct KettlesConfig new_cfg = eng.cfg;
-            if (kettles_config_load_file(eng.cfg.config_path, &new_cfg) == 0) {
-                struct TlsBackendConfig new_tcfg = {};
-                kettles_config_to_tls_cfg(&new_cfg, &new_tcfg);
+            if (eng.cfg.config_path[0] == '\0') {
+                if (eng.cfg.log_level >= 1) {
+                    fprintf(stderr, "[kettles] config reload ignored: no config file\n");
+                    (void)fflush(stderr);
+                }
+            } else {
+                struct KettlesConfig new_cfg = {};
+                kettles_config_init_defaults(&new_cfg);
+                memcpy(new_cfg.config_path, eng.cfg.config_path, sizeof(new_cfg.config_path));
+                new_cfg.mode = eng.cfg.mode;
+                new_cfg.reactor = eng.cfg.reactor;
+
+                int rrc = kettles_config_load_file(eng.cfg.config_path, &new_cfg);
+                new_cfg.max_conns = eng.max_slots;
                 struct TlsBackendCtx *new_ctx = nullptr;
-                if (eng.tls_ops->ctx_create(&new_tcfg, &new_ctx) == 0) {
-                    if (eng.active_slots == 0) {
-                        eng.tls_ops->ctx_destroy(eng.tls_ctx);
-                        eng.tls_ctx = new_ctx;
-                        eng.cfg = new_cfg;
-                    } else {
-                        /* Active connections hold references to old ctx -> defer destruction */
+                if (rrc == 0) {
+                    struct TlsBackendConfig new_tcfg = {};
+                    kettles_config_to_tls_cfg(&new_cfg, &new_tcfg);
+                    rrc = eng.tls_ops->ctx_create(&new_tcfg, &new_ctx);
+                }
+                if (rrc == 0) {
+                    rrc = retire_current_ctx(&eng);
+                    if (rrc != 0) {
                         eng.tls_ops->ctx_destroy(new_ctx);
+                    } else {
+                        eng.tls_ctx = new_ctx;
+                        eng.tls_ctx_refs = 0U;
+                        eng.cfg = new_cfg;
+                        if (eng.cfg.log_level >= 1) {
+                            fprintf(stderr, "[kettles] config reloaded: %s\n", eng.cfg.config_path);
+                            (void)fflush(stderr);
+                        }
                     }
+                }
+                if (rrc != 0 && eng.cfg.log_level >= 1) {
+                    fprintf(stderr, "[kettles] config reload failed (%s): %s\n",
+                            eng.cfg.config_path, strerror(-rrc));
+                    (void)fflush(stderr);
                 }
             }
         }
     }
 
-    if (cfg->log_level >= 1) {
+    if (eng.cfg.log_level >= 1) {
         fprintf(stderr,
                 "[kettles] shutdown: accepted=%lu ok=%lu fail=%lu timeout=%lu enters=%lu sqes=%lu "
                 "cqes=%lu\n",
                 eng.stat_accepted, eng.stat_succeeded, eng.stat_failed, eng.stat_timeouts,
                 eng.ring.stat_enters, eng.ring.stat_sqes_submitted, eng.ring.stat_cqes_reaped);
+        (void)fflush(stderr);
     }
 
 out_cleanup:
     free_slot_pool(&eng);
+    destroy_all_retired_ctxs(&eng);
     uring_pbuf_destroy(&eng.ring, &eng.nl_pbuf);
     uring_destroy(&eng.ring);
     if (eng.sig_fd >= 0) {

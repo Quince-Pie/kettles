@@ -93,9 +93,9 @@ int kettles_config_load_file(const char *path, struct KettlesConfig cfg[restrict
             char *name = trim_inplace(s + 1);
             if (strcmp(name, "debug") == 0) {
                 sec = SEC_DEBUG;
-            } else if (strcmp(name, "authenticate.client") == 0 || strcmp(name, "client") == 0) {
+            } else if (strcmp(name, "client") == 0) {
                 sec = SEC_CLIENT;
-            } else if (strcmp(name, "authenticate.server") == 0 || strcmp(name, "server") == 0) {
+            } else if (strcmp(name, "server") == 0) {
                 sec = SEC_SERVER;
             } else if (strcmp(name, "engine") == 0) {
                 sec = SEC_ENGINE;
