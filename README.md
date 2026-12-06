@@ -1,31 +1,36 @@
-# kettles — C23 Linux 6.18 Raw `io_uring` kTLS Handshake Engine for NFSv4 (RFC 9289)
+# kettles
 
-`kettles` is a single-threaded, zero-`liburing`, zero-`libnl`, zero-`libkeyutils` **ISO C23 (`-std=c23`)** kTLS handshake engine and verification/benchmark suite targeting **Linux 6.18** NFSv4 (`xprtsec=tls`, `xprtsec=mtls`, and kernel-keyring `cert_serial`/`privkey_serial` and external PSK).
+`kettles` is a userspace TLS 1.3 handshake daemon for Linux 6.18+ NFSv4 over TLS (`xprtsec=tls`, `xprtsec=mtls`, and external PSK, RFC 9289). It is for Linux and NixOS administrators running encrypted NFSv4.2 mounts who want a single-process handshake agent with default post-quantum key exchange (`X25519MLKEM768`) and few runtime dependencies.
 
-## Architecture & Linux 6.18 Mechanisms
+## Why it exists
 
-Every kernel interface is encoded directly from primary-source Linux 6.18 UAPI headers using **C23 fixed-underlying-type enums** (`enum ... : uint8_t / uint16_t / uint32_t`) and `static_assert`-checked ABI layouts in [src/uapi_618.h](src/uapi_618.h):
+The standard Linux handshake agent is `ktls-utils` (`tlshd`). It forks a child process per handshake, re-reads certificate and key files on each connection, links against `libnl` and `libkeyutils`, and relies on GnuTLS (which requires extra packages and priority overrides on current distributions to prefer `X25519MLKEM768`).
 
-- **Raw Linux 6.18 `io_uring` ([src/uring.c](src/uring.c))**:
-  - Direct `syscall(__NR_io_uring_setup / enter / register)` (`425 / 426 / 427`) — **no `liburing`**.
-  - Runtime capability discovery via blind `IORING_REGISTER_QUERY` (`IO_URING_QUERY_OPCODES = 0`, `fd = -1U`).
-  - Optimal single-thread reactor setup: `SINGLE_ISSUER | DEFER_TASKRUN | TASKRUN_FLAG | NO_SQARRAY | SUBMIT_ALL | CQSIZE | NO_MMAP | REGISTERED_FD_ONLY | R_DISABLED`.
-  - User-backed ring/SQE buffers + user-backed `IORING_REGISTER_MEM_REGION` (`IORING_MEM_REGION_REG_WAIT_ARG`) with `IORING_ENTER_EXT_ARG | IORING_ENTER_EXT_ARG_REG | IORING_ENTER_NO_IOWAIT` (avoiding slot 63 due to the Linux 6.18 `array_index_nospec(..., cq_wait_size - size)` off-by-one bug in `io_uring/io_uring.c:3330`).
-  - User-backed incremental provided buffer ring (`IORING_REGISTER_PBUF_RING` + `IOU_PBUF_RING_INC` with `min_left = 4096`) for multishot `AF_NETLINK` `READY` / `ACCEPT` reception.
-  - Linked flight submission (`SEND(MSG_WAITALL, IO_LINK | CQE_SKIP_SUCCESS) -> [RECV(MSG_TRUNC)] -> RECV(MSG_PEEK)`) eliminating intermediate send CQEs and premature `DEFER_TASKRUN` wakeups.
-  - **Single-syscall atomic kTLS finalization chain**: `[RECV(MSG_TRUNC)] -> [SEND(Finished)] -> URING_CMD(SETSOCKOPT TCP_ULP) -> TLS_TX -> TLS_RX -> TLS_RX_EXPECT_NO_PAD -> SEND(HANDSHAKE_CMD_DONE) -> CLOSE`, linked with `IOSQE_IO_LINK | IOSQE_CQE_SKIP_SUCCESS` (executes inline under `uring_lock` in `io_uring/cmd_net.c` with zero `io-wq` worker hops).
-- **Zero-`libnl` Generic Netlink ([src/genl.c](src/genl.c))**: resolves `"handshake"` family + `"tlshd"` multicast group, calls `connect(nl_pid = 0)` to prevent userspace spoofing, and encodes/decodes `READY` / `ACCEPT` / `DONE` (positive `u32` `0..4095` status).
-- **Zero-`libkeyutils` Linux Keyring ([src/keyring.c](src/keyring.c))**: raw `SYS_keyctl` (`KEYCTL_READ` / `KEYCTL_DESCRIBE`) with built-in DER-to-PEM conversion for NFSv4 `cert_serial`/`privkey_serial` overrides and external PSKs.
-- **Pure C23 TLS 1.3 KDF ([src/tls13_kdf.c](src/tls13_kdf.c))**: runtime-dispatched 2-way interleaved x86 SHA-NI (`sha,sse4.1,ssse3`) + AVX-512VL 2-way SHA-384 + precomputed constant RFC 8446 `HkdfLabel` message schedules + AVX2/SSSE3 SIMD NSS keylog hex decoding, with clean portable C23 scalar fallbacks and `memset_explicit()` key wiping.
-- **Wave-Exact `io_uring` Batching & Engine Scheduling ([src/uring.c](src/uring.c), [src/engine.c](src/engine.c))**: userspace CQ fast-path, `sq_head_cached` delta tracking, wave-exact `min_complete` + `min_wait_usec` coalescing (hitting the theoretical 4 `io_uring_enter`/batch floor across C=1/16/64), zero-copy CQ ring draining, O(1) `free_stack` slot pool, zero-overhead initial server `conn_step()` skip, and post-CQE-burst deferred `conn_destroy`.
-- **NFSv4 / Linux 6.18 Kernel Contract Compliance**:
-  - Disables TLS 1.3 `NewSessionTicket` on all servers to avoid the Linux 6.18 `net/sunrpc/xprtsock.c` 2-byte/workqueue handshake-record drain bug and keep `rec_seq == 0`.
-  - Requests client certificates optionally on the server: omits `HANDSHAKE_A_DONE_REMOTE_AUTH` when no client cert is sent (`XPT_PEER_AUTH = 0`, allowing `xprtsec=tls` while NFSD rejects `xprtsec=mtls`-only exports) and reports a non-zero peer identity only after full CA verification (`XPT_PEER_AUTH = 1`).
-  - Sets `TLS_RX_EXPECT_NO_PAD = 1` after `TLS_RX` to enable `rx_ctx->zc_capable = 1` zero-copy RX decryption into SUNRPC `ITER_BVEC` page vectors.
-- **Pluggable Sans-I/O TLS 1.3 Backends ([src/backends/](src/backends/))**:
-  - `s2n` (default full RFC 9289 backend — `s2n-tls 1.7.12`, with `s2n_connection_wipe()` pool and `S2N_SELF_SERVICE_BLINDING`)
+`kettles` replaces that model with a single persistent `io_uring` process. TLS contexts are loaded once at startup and swapped live on `SIGHUP` (retiring old contexts only after in-flight handshakes drain), and `io_uring`, Generic Netlink (`handshake`), and `keyctl` are called directly through C23 (`-std=c23`) UAPI definitions without `liburing`, `libnl`, or `libkeyutils`. You can build it against AWS-LC (`X25519MLKEM768` by default, fastest X.509/mTLS), s2n-tls (full RFC 9289 including external PSK), OpenSSL 3.5+ (`X25519MLKEM768` + external PSK), GnuTLS, or mbedTLS.
+
+It is not a drop-in `tlshd` clone: it uses its own `[client]` / `[server]` / `[engine]` / `[debug]` INI format and requires Linux 6.18+ with C23 `glibc` (`>= 2.43`). In matched 2-VM Linux 6.18.60 NFSv4.2 `xprtsec=mtls` benchmarks (`X25519MLKEM768` + `no_pad_rx`), `kettles-awslc` uses 9.5×–10.8× less CPU per handshake than `ktls-utils` at `loglevel=1` (3.4×–4.4× less CPU at `loglevel=0` with logging disabled on both) at similar peak cgroup memory (~2.7–3.0 MiB) while staying at `pids.peak = 1`.
+
+## Architecture
+
+Kernel ABIs are defined directly from Linux 6.18 UAPI headers using C23 fixed-width enums and `static_assert` layout checks in [src/uapi_618.h](src/uapi_618.h):
+
+- **Raw `io_uring` reactor ([src/uring.c](src/uring.c), [src/engine.c](src/engine.c))**:
+  - Direct `io_uring_setup` / `io_uring_enter` / `io_uring_register` syscalls (`425 / 426 / 427`) with runtime opcode probing via blind `IORING_REGISTER_QUERY` (`fd = -1U`).
+  - Ring setup: `SINGLE_ISSUER | DEFER_TASKRUN | TASKRUN_FLAG | NO_SQARRAY | SUBMIT_ALL | CQSIZE | NO_MMAP | REGISTERED_FD_ONLY | R_DISABLED`.
+  - User-backed ring/SQE memory and `IORING_REGISTER_MEM_REGION` (`IORING_MEM_REGION_REG_WAIT_ARG`) with `IORING_ENTER_EXT_ARG | IORING_ENTER_EXT_ARG_REG | IORING_ENTER_NO_IOWAIT` (avoiding slot 63 due to the Linux 6.18 `array_index_nospec(..., cq_wait_size - size)` off-by-one bug in `io_uring/io_uring.c:3330`).
+  - Incremental provided buffer ring (`IORING_REGISTER_PBUF_RING` + `IOU_PBUF_RING_INC`, `min_left = 4096`) for multishot `AF_NETLINK` `READY` / `ACCEPT` reception.
+  - Linked flight submission (`SEND(MSG_WAITALL, IO_LINK | CQE_SKIP_SUCCESS) -> [RECV(MSG_TRUNC)] -> RECV(MSG_PEEK)`) and linked kTLS finalization (`[RECV(MSG_TRUNC)] -> [SEND(Finished)] -> URING_CMD(SETSOCKOPT TCP_ULP) -> TLS_TX -> TLS_RX -> TLS_RX_EXPECT_NO_PAD -> SEND(HANDSHAKE_CMD_DONE) -> CLOSE`), running `setsockopt` inline under `uring_lock` in `io_uring/cmd_net.c` without `io-wq` hops.
+  - Exact TLS record framing (`RX_MODE_PEEK` -> `RX_MODE_EXACT`) so pipelined SUNRPC bytes after `Finished` are never over-read, wave-sized `min_complete` + `min_wait_usec` batching, O(1) slot pool, and post-CQE-burst deferred `conn_destroy`.
+- **Generic Netlink & keyring ([src/genl.c](src/genl.c), [src/keyring.c](src/keyring.c))**: resolves `"handshake"` and its `"tlshd"` multicast group, binds with `connect(nl_pid = 0)` to block userspace spoofing, and reads kernel-keyring DER certificates and PSKs via `SYS_keyctl`.
+- **TLS 1.3 KDF ([src/tls13_kdf.c](src/tls13_kdf.c))**: runtime-dispatched x86 SHA-NI (2-way interleaved), AVX-512VL 2-way SHA-384, precomputed constant RFC 8446 `HkdfLabel` schedules, AVX2/SSSE3 NSS keylog hex decoding, portable C23 scalar fallbacks, and `memset_explicit()` secret wiping.
+- **Linux 6.18 NFSv4 contract**:
+  - Disables server `NewSessionTicket` emission so `rec_seq` stays `0` and avoids the Linux 6.18 `net/sunrpc/xprtsock.c` 2-byte/workqueue post-handshake drain bug.
+  - Requests client certificates optionally on the server: omits `HANDSHAKE_A_DONE_REMOTE_AUTH` when no client cert is sent (`XPT_PEER_AUTH = 0`, allowing `xprtsec=tls` while NFSD rejects `xprtsec=mtls`-only exports) and reports a non-zero peer identity only after full CA and EKU verification (`XPT_PEER_AUTH = 1`).
+  - Enables `TLS_RX_EXPECT_NO_PAD = 1` after `TLS_RX` so the kernel can decrypt directly into SUNRPC `ITER_BVEC` page vectors (`rx_ctx->zc_capable = 1`).
+- **Sans-I/O TLS 1.3 backends ([src/backends/](src/backends/))**:
+  - `s2n` (default full RFC 9289 backend — `s2n-tls 1.7.12`, pooled `s2n_connection_wipe()` + `S2N_SELF_SERVICE_BLINDING`)
   - `awslc` (fastest X.509/mTLS backend — `AWS-LC 5.14.0`, negotiates `X25519MLKEM768` by default, lacks RFC 8446 raw external PSK)
-  - `openssl` (`OpenSSL 3.5.9`, fastest external PSK backend)
+  - `openssl` (`OpenSSL 3.5.9`, fastest external PSK backend, negotiates `X25519MLKEM768` by default)
   - `gnutls` (`GnuTLS 3.8.13`, direct `gnutls_record_get_state()` key/IV/seq extraction)
   - `mbedtls` (`mbedTLS 3.6.7`, smallest memory & library footprint)
 
@@ -246,6 +251,39 @@ nix develop --command ./scripts/qemu-linux618.sh bench
 | `openssl` `psk` C=64 | 3,853.8 | 3,868.5 | **13,812** / **17,606** | 15,584 / 17,648 | **0.06** vs 24.05 (**385×**) |
 | `s2n-tls` `tls` C=16 | **2,477.9** | 2,426.7 | **5,893** / **7,297** | 6,420 / 7,845 | **0.25** vs 24.19 (**96.8×**) |
 | `s2n-tls` `psk` C=64 | **3,398.4** | 3,125.4 | **15,317** / **20,878** | 16,321 / 22,711 | **0.06** vs 24.05 (**385×**) |
+
+#### 4. `kettles-awslc` vs `ktls-utils 1.5.0` (2-VM Linux 6.18.60 NFSv4.2 mTLS)
+*(Isolated 2-VM NixOS 26.05 Linux 6.18.60 KVM runs: `server` + `client`, 4 vCPUs / 2 GiB RAM each; identical ECDSA P-256 PKI, `xprtsec=mtls`, `X25519MLKEM768` via `ktls-utils` + GnuTLS/`leancrypto`, and `no_pad_rx` verified on both; median of 3 fresh-restart repetitions per workload; exact handshake counts from `/proc/net/tls_stat` `ΔTlsTxSw`; CPU/hs is cgroup v2 `cpu.stat` `Δusage_usec / ΔTlsTxSw` excluding one-time startup)*
+
+| Workload | Metric | `ktls-utils 1.5.0` | `kettles-awslc` | Ratio |
+|---|---|---|---|---|
+| `nconnect=8`, `loglevel=1` *(20 cycles = 200 hs/side)* | Wall time | `5.323 s` *(5.25–5.37)* | **`1.702 s`** *(1.66–1.76)* | **3.13× faster** |
+| | Server CPU/hs | `5,243 µs` *(1,361 u + 3,863 s)* | **`552 µs`** *(380 u + 138 s)* | **9.51× less CPU** |
+| | Client CPU/hs | `5,720 µs` *(1,329 u + 4,342 s)* | **`531 µs`** *(376 u + 155 s)* | **10.77× less CPU** |
+| `nconnect=8`, `loglevel=0` *(20 cycles = 200 hs/side)* | Wall time | `1.882 s` *(1.79–1.93)* | **`1.389 s`** *(1.37–1.44)* | **1.35× faster** |
+| | Server CPU/hs | `2,153 µs` *(935 u + 1,218 s)* | **`485 µs`** *(346 u + 140 s)* | **4.44× less CPU** |
+| | Client CPU/hs | `2,134 µs` *(1,026 u + 1,107 s)* | **`511 µs`** *(378 u + 133 s)* | **4.18× less CPU** |
+| `nconnect=1`, `loglevel=0` *(40 cycles = 120 hs/side)* | Wall time | `2.690 s` *(2.64–2.71)* | **`2.378 s`** *(2.37–2.49)* | **1.13× faster** |
+| | Server CPU/hs | `2,142 µs` *(867 u + 1,254 s)* | **`560 µs`** *(411 u + 155 s)* | **3.82× less CPU** |
+| | Client CPU/hs | `2,087 µs` *(1,221 u + 867 s)* | **`607 µs`** *(455 u + 150 s)* | **3.44× less CPU** |
+
+| Workload | Side | Daemon | Cgroup `memory.peak` | Cgroup `memory.current` | Main PID `VmRSS` (`RssAnon`) | `pids.peak` |
+|---|---|---|---|---|---|---|
+| `nconnect=8`, `loglevel=1` | Server | `ktls-utils 1.5.0` | `2.88 MiB` | `1.52 MiB` | `4.98 MiB` (`744 KiB`) | `3` |
+| | Server | **`kettles-awslc`** | **`2.75 MiB`** | `2.11 MiB` | `5.41 MiB` (`852 KiB`) | **`1`** |
+| | Client | `ktls-utils 1.5.0` | `3.01 MiB` | `1.70 MiB` | `5.06 MiB` (`744 KiB`) | `3` |
+| | Client | **`kettles-awslc`** | **`2.69 MiB`** | `1.93 MiB` | `5.41 MiB` (`868 KiB`) | **`1`** |
+| `nconnect=8`, `loglevel=0` | Server | `ktls-utils 1.5.0` | `2.86 MiB` | `1.77 MiB` | `5.04 MiB` (`740 KiB`) | `3` |
+| | Server | **`kettles-awslc`** | **`2.67 MiB`** | `1.74 MiB` | `5.38 MiB` (`852 KiB`) | **`1`** |
+| | Client | `ktls-utils 1.5.0` | `2.85 MiB` | `1.51 MiB` | `5.02 MiB` (`740 KiB`) | `3` |
+| | Client | **`kettles-awslc`** | **`2.69 MiB`** | `1.73 MiB` | `5.39 MiB` (`868 KiB`) | **`1`** |
+| `nconnect=1`, `loglevel=0` | Server | `ktls-utils 1.5.0` | **`2.73 MiB`** | `1.55 MiB` | `5.10 MiB` (`740 KiB`) | `2` |
+| | Server | `kettles-awslc` | `2.94 MiB` | `1.77 MiB` | `5.37 MiB` (`844 KiB`) | **`1`** |
+| | Client | `ktls-utils 1.5.0` | **`2.63 MiB`** | `1.54 MiB` | `5.13 MiB` (`740 KiB`) | `2` |
+| | Client | `kettles-awslc` | `2.86 MiB` | `1.68 MiB` | `5.39 MiB` (`856 KiB`) | **`1`** |
+
+- At `loglevel=1`, `ktls-utils` spends ~3.1–3.6 ms/hs on per-handshake logging and journal/syslog syscalls; at `loglevel=0` (zero logging on both), `kettles` still cuts server/client CPU by **4.4× / 4.2×** at `nconnect=8` (~2.7× less user CPU, ~8–9× less kernel CPU).
+- Peak cgroup memory is within ~200–300 KiB on both contenders at low concurrency: `kettles` peaks 5–12% lower at `nconnect=8` with `pids.peak = 1`, while `ktls-utils` peaks ~200 KiB lower at `nconnect=1` because `kettles` keeps its `io_uring` rings and active slot buffers resident in-process instead of freeing ephemeral forked children.
 
 ## Material Limits
 
