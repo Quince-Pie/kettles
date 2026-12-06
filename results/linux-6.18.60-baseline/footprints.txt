@@ -1,0 +1,5 @@
+backend=s2n bin_bytes=332344 shared_libs=9
+backend=openssl bin_bytes=327208 shared_libs=7
+backend=gnutls bin_bytes=317560 shared_libs=14
+backend=mbedtls bin_bytes=327824 shared_libs=6
+backend=awslc bin_bytes=318296 shared_libs=8

@@ -1,0 +1,71 @@
+c[?7l[2J[0mSeaBIOS (version rel-1.17.0-0-gb52ca86e094d-prebuilt.qemu.org)
+
+
+iPXE (http://ipxe.org) 00:03.0 CA00 PCI2.10 PnP PMM+7EFD1BC0+7EF31BC0 CA00
+Press Ctrl-B to configure iPXE (PCI 00:03.0)...                                                                               
+
+
+Booting from ROM..c[?7l[2J[0m.================================================================
+KERNEL: Linux (none) 6.18.60 #1-NixOS SMP PREEMPT_DYNAMIC Fri Oct 30 12:06:41 UTC 2026 x86_64 GNU/Linux
+CPU:    model name	: AMD Ryzen 9 9950X3D 16-Core Processor
+MEM:    MemTotal:        2016660 kB
+================================================================
+nfs.localio_enabled=N
+=== [1] Linux 6.18.60 io_uring + handshake genl --probe ===
+{"backend":"s2n-tls","external_psk":true,"uring_query_rc":0,"nr_opcodes":63,"nr_reg_opcodes":36,"features":"0x3ffff","setup_flags":"0x7ffff","enter_flags":"0xff","genl_handshake_rc":0,"handshake_family_id":36,"tlshd_mcgrp_id":15}
+=== [2] Starting Linux 6.18.60 NFSD v4.2 server ===
+NFSD active threads: 4 (grace ended)
+=== [3] End-to-End NFSv4.2 xprtsec=tls & xprtsec=mtls across ALL 5 TLS backends ===
+--- Testing real NFSv4.2 kTLS with backend=s2n ---
+PASS backend=s2n: xprtsec=tls + mtls-isolation + xprtsec=mtls + 16 MiB SHA-256 verified
+[kettles] shutdown: accepted=6 ok=6 fail=0 timeout=0 enters=25 sqes=79 cqes=35
+--- Testing real NFSv4.2 kTLS with backend=openssl ---
+PASS backend=openssl: xprtsec=tls + mtls-isolation + xprtsec=mtls + 16 MiB SHA-256 verified
+[kettles] shutdown: accepted=6 ok=6 fail=0 timeout=0 enters=27 sqes=79 cqes=35
+--- Testing real NFSv4.2 kTLS with backend=gnutls ---
+PASS backend=gnutls: xprtsec=tls + mtls-isolation + xprtsec=mtls + 16 MiB SHA-256 verified
+[kettles] shutdown: accepted=6 ok=6 fail=0 timeout=0 enters=24 sqes=79 cqes=35
+--- Testing real NFSv4.2 kTLS with backend=mbedtls ---
+PASS backend=mbedtls: xprtsec=tls + mtls-isolation + xprtsec=mtls + 16 MiB SHA-256 verified
+[kettles] shutdown: accepted=6 ok=6 fail=0 timeout=0 enters=25 sqes=79 cqes=35
+--- Testing real NFSv4.2 kTLS with backend=awslc ---
+PASS backend=awslc: xprtsec=tls + mtls-isolation + xprtsec=mtls + 16 MiB SHA-256 verified
+[kettles] shutdown: accepted=6 ok=6 fail=0 timeout=0 enters=25 sqes=79 cqes=35
+=== [4] Kernel Keyring Override (cert_serial + privkey_serial DER->PEM) ===
+Loaded DER keyring serials: cert=697973869 key=457386109
+PASS: Kernel keyring DER cert_serial/privkey_serial mTLS verified!
+=== [5] Adversarial Rogue Client Cert Rejection on xprtsec=mtls ===
+[kettles] shutdown: accepted=886 ok=443 fail=443 timeout=0 enters=3814 sqes=8864 cqes=4875
+PASS: Rogue client cert rejected by kettles + NFSD!
+=== [6] Bulk 256 MiB NFSv4.2 kTLS Data-Path Throughput (EXPECT_NO_PAD=1 vs 0, warmed & interleaved) ===
+NFSv4.2 kTLS 256 MiB (nopad_on rep=1): write=1754ms read=603ms delta_tls_socks=0
+NFSv4.2 kTLS 256 MiB (nopad_off rep=1): write=148ms read=142ms delta_tls_socks=0
+NFSv4.2 kTLS 256 MiB (nopad_on rep=2): write=91ms read=155ms delta_tls_socks=0
+NFSv4.2 kTLS 256 MiB (nopad_off rep=2): write=136ms read=167ms delta_tls_socks=0
+NFSv4.2 kTLS 256 MiB (nopad_on rep=3): write=133ms read=141ms delta_tls_socks=0
+NFSv4.2 kTLS 256 MiB (nopad_off rep=3): write=146ms read=159ms delta_tls_socks=0
+--- /proc/net/tls_stat after NFSv4.2 kTLS tests ---
+TlsCurrTxSw                     	0
+TlsCurrRxSw                     	0
+TlsCurrTxDevice                 	0
+TlsCurrRxDevice                 	0
+TlsTxSw                         	487
+TlsRxSw                         	487
+TlsTxDevice                     	0
+TlsRxDevice                     	0
+TlsDecryptError                 	0
+TlsRxDeviceResync               	0
+TlsDecryptRetry                 	0
+TlsRxNoPadViolation             	0
+TlsRxRekeyOk                    	0
+TlsRxRekeyError                 	0
+TlsTxRekeyOk                    	0
+TlsTxRekeyError                 	0
+TlsRxRekeyReceived              	0
+=== [7] Real NFSv4.2 Mount/Umount Handshake Cycles (20x xprtsec=tls, 20x xprtsec=mtls) ===
+Real NFSv4.2 20x mount+umount (xprtsec=tls): total=630ms
+Real NFSv4.2 20x mount+umount (xprtsec=mtls): total=673ms
+[kettles] shutdown: accepted=80 ok=80 fail=0 timeout=0 enters=332 sqes=1004 cqes=442
+=== ALL LINUX 6.18.60 NFSv4.2-OVER-kTLS VERIFICATION TESTS PASSED ===
+KETTLES_GUEST_EXIT=0
+[   13.056285] reboot: Power down

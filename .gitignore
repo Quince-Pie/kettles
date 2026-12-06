@@ -1,0 +1,9 @@
+/build/
+/compile_commands.json
+/result
+/result-*
+/.direnv/
+*.tracy
+/material
+/evolve/
+/results/profiles/

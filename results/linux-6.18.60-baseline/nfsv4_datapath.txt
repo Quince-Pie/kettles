@@ -1,0 +1,6 @@
+NFSv4.2 kTLS 256 MiB (nopad_on rep=1): write=913ms read=262ms delta_tls_socks=0
+NFSv4.2 kTLS 256 MiB (nopad_off rep=1): write=137ms read=142ms delta_tls_socks=0
+NFSv4.2 kTLS 256 MiB (nopad_on rep=2): write=112ms read=136ms delta_tls_socks=0
+NFSv4.2 kTLS 256 MiB (nopad_off rep=2): write=97ms read=139ms delta_tls_socks=0
+NFSv4.2 kTLS 256 MiB (nopad_on rep=3): write=93ms read=145ms delta_tls_socks=0
+NFSv4.2 kTLS 256 MiB (nopad_off rep=3): write=100ms read=183ms delta_tls_socks=0

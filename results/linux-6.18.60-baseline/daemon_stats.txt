@@ -1,0 +1,1 @@
+[kettles] shutdown: accepted=80 ok=80 fail=0 timeout=0 enters=320 sqes=1004 cqes=442

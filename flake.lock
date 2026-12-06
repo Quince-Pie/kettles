@@ -1,0 +1,49 @@
+{
+  "nodes": {
+    "nixpkgs": {
+      "locked": {
+        "lastModified": 1796087880,
+        "narHash": "sha256-P2MPChVGraSc3Lt8RCUpTwu07reSinLxqmVV/rzq2io=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "c555305170f8bdcc9d420912c04cdf3d6d61d08c",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "ref": "nixos-unstable",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
+    "root": {
+      "inputs": {
+        "nixpkgs": "nixpkgs",
+        "tracy-flake": "tracy-flake"
+      }
+    },
+    "tracy-flake": {
+      "inputs": {
+        "nixpkgs": [
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1795452970,
+        "narHash": "sha256-43lsDAuUCl0PykARH/R6QzDOQrP77vRYri2PtgUdBCk=",
+        "owner": "Quince-Pie",
+        "repo": "tracy-flake",
+        "rev": "7a2111f9c49034fd307d3daed67ce834a67bddde",
+        "type": "github"
+      },
+      "original": {
+        "owner": "Quince-Pie",
+        "ref": "v0.15.0",
+        "repo": "tracy-flake",
+        "type": "github"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}
