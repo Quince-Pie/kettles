@@ -231,12 +231,20 @@ int main(void)
     CHECK(run_mem_handshake(ops, ctx, &cp_mtls, &sp_x509, 7, true, &cr, &sr));
     CHECK(sr.peer_authenticated);
     CHECK(sr.has_peer_cert_hash);
-    if (strcmp(ops->name, "aws-lc") == 0) {
+    if (strcmp(ops->name, "aws-lc") == 0 || strcmp(ops->name, "openssl") == 0) {
         CHECK(cr.kex_group != nullptr && strcmp(cr.kex_group, "X25519MLKEM768") == 0);
         CHECK(sr.kex_group != nullptr && strcmp(sr.kex_group, "X25519MLKEM768") == 0);
     } else if (strcmp(ops->name, "mbedtls") != 0) {
         CHECK(cr.kex_group != nullptr && cr.kex_group[0] != '\0');
         CHECK(sr.kex_group != nullptr && sr.kex_group[0] != '\0');
+    }
+
+    /* 2b. Pool-isolation check: repeated alternating UNAUTH / mTLS / IP-literal on same ctx */
+    for (int round = 0; round < 3; ++round) {
+        CHECK(run_mem_handshake(ops, ctx, &cp_tls, &sp_x509, 0, true, &cr, &sr));
+        CHECK(!sr.peer_authenticated);
+        CHECK(run_mem_handshake(ops, ctx, &cp_mtls, &sp_x509, 0, true, &cr, &sr));
+        CHECK(sr.peer_authenticated && sr.has_peer_cert_hash);
     }
 
     /* 3. IP-literal peername (mount -t nfs4 -o xprtsec=tls 127.0.0.1:/export) MUST pass */
@@ -386,6 +394,10 @@ int main(void)
         };
         CHECK(run_mem_handshake(ops, ctx, &cp_psk, &sp_psk, 0, true, &cr, &sr));
         CHECK(sr.peer_authenticated && sr.matched_psk_serial == 777);
+        if (strcmp(ops->name, "openssl") == 0 || strcmp(ops->name, "s2n-tls") == 0) {
+            /* RFC 9289 Section 5.2.2 forward secrecy: psk_dhe_ke MUST negotiate a DHE group */
+            CHECK(cr.kex_group != nullptr && cr.kex_group[0] != '\0');
+        }
     }
 
     ops->ctx_destroy(ctx);

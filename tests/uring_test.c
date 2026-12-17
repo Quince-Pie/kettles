@@ -137,10 +137,46 @@ static void test_pbuf_inc_and_setsockopt_link_chain(void)
     uring_destroy(&ring);
 }
 
+static void test_submit_and_wait_etime_accounting(void)
+{
+    struct Uring ring = {};
+    CHECK(uring_init(&ring, 32, 128, 0) == 0);
+
+    int sv[2] = {-1, -1};
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sv) == 0);
+
+    uint8_t buf[16] = {};
+    for (uint32_t i = 0; i < 4U; ++i) {
+        struct K618UringSqe *sqe = uring_get_sqe(&ring);
+        CHECK(sqe != nullptr);
+        uring_prep_recv(sqe, sv[0], buf, sizeof(buf), 0, 0, 0, 200ULL + i);
+    }
+
+    int rc = uring_submit_and_wait(&ring, 1, 1'500'000LL, 0);
+    CHECK(rc == -ETIME);
+    CHECK(ring.stat_sqes_submitted == 4ULL);
+    CHECK(ring.sq_pending == 0U);
+    CHECK(uring_sq_space_left(&ring) == ring.sq_entries);
+
+    struct K618UringSqe *csqe = uring_get_sqe(&ring);
+    CHECK(csqe != nullptr);
+    uring_prep_cancel_fd(csqe, sv[0], URING_CANCEL_FD | URING_CANCEL_ALL, 0, 299ULL);
+    CHECK(uring_submit_and_wait(&ring, 5, 500'000'000LL, 0) >= 0);
+
+    struct K618UringCqe cqes[8] = {};
+    CHECK(uring_reap_cqes(&ring, 8, cqes) == 5U);
+    CHECK(ring.stat_sqes_submitted == 5ULL);
+
+    close(sv[0]);
+    close(sv[1]);
+    uring_destroy(&ring);
+}
+
 int main(void)
 {
     test_query_and_ring_lifecycle();
     test_pbuf_inc_and_setsockopt_link_chain();
+    test_submit_and_wait_etime_accounting();
     printf("uring_test: PASS\n");
     return 0;
 }

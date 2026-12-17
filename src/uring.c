@@ -19,8 +19,22 @@ static inline long sys_io_uring_setup(uint32_t entries, struct K618UringParams *
 static inline long sys_io_uring_enter(uint32_t fd, uint32_t to_submit, uint32_t min_complete,
                                       uint32_t flags, const void *argp, size_t argsz)
 {
+#if defined(__x86_64__) && defined(__linux__)
+    long ret;
+    register unsigned long r10 __asm__("r10") = (unsigned long)flags;
+    register const void *r8 __asm__("r8") = argp;
+    register size_t r9 __asm__("r9") = argsz;
+    __asm__ volatile("syscall"
+                     : "=a"(ret)
+                     : "a"((long)K618_NR_IO_URING_ENTER), "D"((unsigned long)fd),
+                       "S"((unsigned long)to_submit), "d"((unsigned long)min_complete), "r"(r10),
+                       "r"(r8), "r"(r9)
+                     : "rcx", "r11", "memory");
+    return ret;
+#else
     long r = syscall(K618_NR_IO_URING_ENTER, fd, to_submit, min_complete, flags, argp, argsz);
     return r < 0 ? -errno : r;
+#endif
 }
 
 static inline long sys_io_uring_register(uint32_t fd, uint32_t opcode, void *arg, uint32_t nr_args)
@@ -550,6 +564,7 @@ int uring_submit_and_wait(struct Uring ring[restrict static 1], uint32_t min_com
         }
     }
 
+    uint32_t unsubmitted_base = ring->sq_tail_cached - to_submit;
     if (to_submit > 0U) {
         /* Pair with kernel smp_load_acquire(&rings->sq.tail) in io_uring.h:502 */
         atomic_store_explicit(ring->sq_tail, ring->sq_tail_cached, memory_order_release);
@@ -576,18 +591,23 @@ int uring_submit_and_wait(struct Uring ring[restrict static 1], uint32_t min_com
 
     const void *argp = nullptr;
     size_t argsz = 0;
+    bool use_min_wait = (min_complete > 1U && min_wait_usec > 0U);
 
     if (need_getevents) {
         flags |= URING_ENTER_GETEVENTS;
-        bool use_min_wait = (min_complete > 1U && min_wait_usec > 0U);
-        if (ring->has_reg_wait && (timeout_ns >= 0 || use_min_wait)) {
+        if (min_complete > 0U && ring->has_reg_wait && (timeout_ns >= 0 || use_min_wait)) {
             /* Both EXT_ARG and EXT_ARG_REG MUST be set on Linux 6.18 (io_uring.c:3362). */
             flags |= URING_ENTER_EXT_ARG | URING_ENTER_EXT_ARG_REG;
             constexpr uint32_t slot = URING_WAIT_SLOT_DEADLINE;
             struct K618UringRegWait *w = &ring->wait_region[slot];
             if (timeout_ns >= 0) {
-                w->ts.tv_sec = timeout_ns / 1'000'000'000LL;
-                w->ts.tv_nsec = timeout_ns % 1'000'000'000LL;
+                if (timeout_ns >= 1'000'000'000LL) {
+                    w->ts.tv_sec = timeout_ns / 1'000'000'000LL;
+                    w->ts.tv_nsec = timeout_ns % 1'000'000'000LL;
+                } else {
+                    w->ts.tv_sec = 0;
+                    w->ts.tv_nsec = timeout_ns;
+                }
                 w->flags = URING_REG_WAIT_TS;
             } else {
                 w->ts.tv_sec = 0;
@@ -605,13 +625,35 @@ int uring_submit_and_wait(struct Uring ring[restrict static 1], uint32_t min_com
 
     long ret = sys_io_uring_enter(ring->ring_idx, to_submit, min_complete, flags, argp, argsz);
     ring->stat_enters++;
-    if (ret > 0) {
-        ring->stat_sqes_submitted += (uint64_t)ret;
+
+    uint32_t consumed = 0;
+    if (to_submit > 0U) {
+        if (__builtin_expect(ret == (long)to_submit, 1)) {
+            consumed = to_submit;
+            ring->sq_head_cached = unsubmitted_base + consumed;
+            ring->stat_sqes_submitted += (uint64_t)consumed;
+        } else {
+            uint32_t new_head = atomic_load_explicit(ring->sq_head, memory_order_acquire);
+            consumed = new_head - unsubmitted_base;
+            ring->sq_head_cached = new_head;
+            ring->stat_sqes_submitted += (uint64_t)consumed;
+            ring->sq_pending = ring->sq_tail_cached - new_head;
+        }
     }
-    if (ret > 0) {
-        ring->sq_head_cached += (uint32_t)ret;
-    } else if (to_submit > 0U) {
-        ring->sq_head_cached = atomic_load_explicit(ring->sq_head, memory_order_acquire);
+
+    /*
+     * Linux io_uring_enter returns `submitted ? submitted : ret`, masking -ETIME when
+     * to_submit > 0. Surface -ETIME if all SQEs submitted and wait timed out short of min_needed.
+     */
+    if (to_submit > 0U && ret >= 0 && min_complete > 0U && timeout_ns >= 0 &&
+        consumed == to_submit) {
+        uint32_t cq_avail =
+            atomic_load_explicit(ring->cq_tail, memory_order_acquire) - ring->cq_head_cached;
+        uint32_t min_needed = use_min_wait ? 1U : min_complete;
+        if (__builtin_expect(cq_avail < min_needed, 0)) {
+            TracyCZoneEnd(zone);
+            return -ETIME;
+        }
     }
 
     TracyCZoneEnd(zone);

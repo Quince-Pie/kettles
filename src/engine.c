@@ -8,6 +8,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/netlink.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <signal.h>
@@ -21,8 +22,12 @@
 #include <unistd.h>
 
 /* Staging buffer sizes per concurrent handshake slot (covers full TLS 1.3 cert chains) */
+
 constexpr size_t HS_RX_BUF_CAP = 20'480;
 constexpr size_t HS_TX_BUF_CAP = 20'480;
+/* +64B / +128B cache-line color offsets prevent 4 KiB L1D cache-set aliasing across slots */
+constexpr size_t HS_RX_STRIDE = 20'544;
+constexpr size_t HS_SLOT_STRIDE = 41'088;
 constexpr size_t HS_MAX_RECORD_LEN = 18'432;
 constexpr uint16_t NL_PBUF_BGID = 0;
 constexpr uint32_t NL_PBUF_COUNT = 32;
@@ -99,44 +104,56 @@ enum SlotState : uint8_t {
 enum RxMode : uint8_t {
     RX_MODE_PEEK = 0,
     RX_MODE_EXACT = 1,
+    RX_MODE_DIRECT = 2,
 };
 
+/* Shared immutable setsockopt payloads (avoids per-slot dirty cache-line storage) */
+static char g_ulp_tls_name[4] = "tls";
+static uint32_t g_no_pad_one = 1U;
+
 struct HandshakeSlot {
+    /* Cache line 0 (64 bytes): hot CQE dispatch & Flight 1/2 state-machine fields */
     alignas(KTLS_CACHE_LINE) struct TlsBackendConn *tls_conn;
-    struct TlsBackendCtx *slot_ctx;
     uint8_t *rx_buf;
     uint8_t *tx_buf;
-
-    int64_t start_ns;
-    int64_t deadline_ns;
-
-    struct TlsHandshakeResult hs_res;
-    uint8_t done_nl_buf[64];
-    char peername[64];
-    uint32_t done_nl_len;
-    uint32_t no_pad_val;
-    char ulp_name[4]; /* "tls\0" */
-
     uint32_t gen;
-    uint32_t rx_len;   /* bytes currently valid in rx_buf */
-    uint32_t rx_pos;   /* bytes consumed so far in exact mode */
-    uint32_t tx_len;   /* outbound flight length in tx_buf */
-    uint32_t tx_sent;  /* bytes already sent */
-    uint32_t err_code; /* positive Linux errno for error path */
     int32_t sockfd;
-
+    uint32_t rx_len;           /* bytes currently valid in rx_buf */
+    uint32_t rx_pos;           /* bytes consumed so far */
+    uint32_t tx_len;           /* outbound flight length in tx_buf */
+    uint32_t tx_sent;          /* bytes already sent */
+    uint32_t linked_drain_len; /* pending drain length for active linked chain */
     enum SlotState state;
     enum RxMode rx_mode;
     enum TlsRole role;
     enum HandshakeAuthMode auth_mode;
     bool recv_inflight;
     bool send_inflight;
-    bool cancel_inflight;
-    bool handshake_complete;
+    bool linked_send;
     bool stepped;
+    bool handshake_complete;
+    bool want_write;
     bool is_bench_slot;
+    enum UringTagKind final_last_tag;
+
+    /* Cache line 1 (<= 64 bytes): finalization / cancellation / timing metadata */
+    int64_t start_ns;
+    int64_t deadline_ns;
+    struct TlsBackendCtx *slot_ctx;
+    uint32_t exact_base_len; /* base offset in rx_buf for inflight exact recv */
+    uint32_t exact_req_len;
     uint32_t pending_drain;
+    uint32_t final_send_len;
+    uint32_t final_drain_len;
+    uint32_t err_code; /* positive Linux errno for error path */
     uint32_t bench_pair_idx;
+    uint32_t done_nl_len;
+    bool cancel_inflight;
+
+    /* Cold payloads */
+    struct TlsHandshakeResult hs_res;
+    uint8_t done_nl_buf[64];
+    char peername[64];
 };
 
 struct RetiredTlsCtx {
@@ -189,70 +206,23 @@ struct DaemonEngine {
 };
 
 /* ============================================================================
- * Shared Telemetry & Memory Helpers
- * ============================================================================ */
-
-void kettles_read_proc_mem_kb(uint64_t rss_kb[restrict static 1],
-                              uint64_t hwm_kb[restrict static 1])
-{
-    *rss_kb = 0;
-    *hwm_kb = 0;
-    FILE *fp = fopen("/proc/self/status", "r");
-    if (fp == nullptr) {
-        return;
-    }
-    char line[256] = {};
-    while (fgets(line, (int)sizeof(line), fp) != nullptr) {
-        if (strncmp(line, "VmRSS:", 6) == 0) {
-            *rss_kb = strtoull(line + 6, nullptr, 10);
-        } else if (strncmp(line, "VmHWM:", 6) == 0) {
-            *hwm_kb = strtoull(line + 6, nullptr, 10);
-        }
-    }
-    (void)fclose(fp);
-}
-
-static int cmp_u64(const void *a, const void *b)
-{
-    uint64_t va = *(const uint64_t *)a;
-    uint64_t vb = *(const uint64_t *)b;
-    return (va > vb) - (va < vb);
-}
-
-void kettles_compute_latency_stats(size_t n, uint64_t *restrict samples_ns,
-                                   struct KettlesBenchReport out[restrict static 1])
-{
-    if (n == 0) {
-        return;
-    }
-    qsort(samples_ns, n, sizeof(uint64_t), cmp_u64);
-    uint64_t sum = 0;
-    for (size_t i = 0; i < n; ++i) {
-        sum += samples_ns[i];
-    }
-    size_t i50 = (n - 1U) * 50U / 100U;
-    size_t i95 = (n - 1U) * 95U / 100U;
-    size_t i99 = (n - 1U) * 99U / 100U;
-    size_t i999 = (n - 1U) * 999U / 1000U;
-
-    out->mean_us = ((double)sum / (double)n) / 1000.0;
-    out->p50_us = (double)samples_ns[i50] / 1000.0;
-    out->p95_us = (double)samples_ns[i95] / 1000.0;
-    out->p99_us = (double)samples_ns[i99] / 1000.0;
-    out->p999_us = (double)samples_ns[i999] / 1000.0;
-}
-
-/* ============================================================================
  * Slot Pool Lifecycle & Atomic kTLS Finalization Chain
  * ============================================================================ */
 
 [[nodiscard]] static int alloc_slot_pool(struct DaemonEngine eng[restrict static 1],
                                          uint32_t max_slots)
 {
-    size_t per_slot = HS_RX_BUF_CAP + HS_TX_BUF_CAP;
-    size_t slab_bytes = 0;
-    if (ckd_mul(&slab_bytes, (size_t)max_slots, per_slot)) {
+    size_t raw_slab = 0;
+    if (ckd_mul(&raw_slab, (size_t)max_slots, HS_SLOT_STRIDE)) {
         return -EOVERFLOW;
+    }
+    size_t slab_rem = raw_slab % KTLS_PAGE_SIZE;
+    size_t slab_bytes = raw_slab;
+    if (slab_rem != 0U && ckd_add(&slab_bytes, raw_slab, KTLS_PAGE_SIZE - slab_rem)) {
+        return -EOVERFLOW;
+    }
+    if (slab_bytes == 0U) {
+        slab_bytes = KTLS_PAGE_SIZE;
     }
 
     struct HandshakeSlot *slots =
@@ -281,12 +251,17 @@ void kettles_compute_latency_stats(size_t n, uint64_t *restrict samples_ns,
         return -ENOMEM;
     }
 
+    bool prefault = max_slots <= 512U;
     for (uint32_t i = 0; i < max_slots; ++i) {
         slots[i].sockfd = -1;
-        slots[i].rx_buf = slab + ((size_t)i * per_slot);
-        slots[i].tx_buf = slots[i].rx_buf + HS_RX_BUF_CAP;
-        memcpy(slots[i].ulp_name, "tls", 4);
-        slots[i].no_pad_val = 1U;
+        slots[i].rx_buf = slab + ((size_t)i * HS_SLOT_STRIDE);
+        slots[i].tx_buf = slots[i].rx_buf + HS_RX_STRIDE;
+        if (prefault) {
+            *(volatile uint8_t *)slots[i].rx_buf = 0;
+            *(volatile uint8_t *)(slots[i].rx_buf + KTLS_PAGE_SIZE) = 0;
+            *(volatile uint8_t *)slots[i].tx_buf = 0;
+            *(volatile uint8_t *)(slots[i].tx_buf + KTLS_PAGE_SIZE) = 0;
+        }
         free_stack[i] = max_slots - 1U - i;
     }
 
@@ -484,15 +459,25 @@ acquire_free_slot(struct DaemonEngine eng[restrict static 1], uint32_t out_idx[r
     s->rx_pos = 0;
     s->tx_len = 0;
     s->tx_sent = 0;
+    s->exact_base_len = 0;
+    s->exact_req_len = 0;
+    s->linked_drain_len = 0;
+    s->final_send_len = 0;
+    s->final_drain_len = 0;
+    s->done_nl_len = 0;
     s->err_code = 0;
     s->sockfd = -1;
     s->state = SLOT_ACTIVE;
     s->rx_mode = RX_MODE_PEEK;
+    s->final_last_tag = TAG_NONE;
     s->recv_inflight = false;
     s->send_inflight = false;
+    s->linked_send = false;
     s->cancel_inflight = false;
     s->handshake_complete = false;
+    s->want_write = false;
     s->stepped = false;
+    s->is_bench_slot = false;
     s->pending_drain = 0;
     eng->active_slots++;
     *out_idx = idx;
@@ -511,13 +496,21 @@ static void release_slot(struct DaemonEngine eng[restrict static 1],
         }
         s->tls_conn = nullptr;
     }
-    kdf_wipe_blob(&s->hs_res.tx_blob);
-    kdf_wipe_blob(&s->hs_res.rx_blob);
-    release_slot_ctx_ref(eng, s);
+    if (s->hs_res.tx_blob.len > 0U) {
+        kdf_wipe_blob(&s->hs_res.tx_blob);
+    }
+    if (s->hs_res.rx_blob.len > 0U) {
+        kdf_wipe_blob(&s->hs_res.rx_blob);
+    }
+    if (__builtin_expect(s->slot_ctx != nullptr, 0)) {
+        release_slot_ctx_ref(eng, s);
+    }
     s->sockfd = -1;
     s->recv_inflight = false;
     s->send_inflight = false;
+    s->linked_send = false;
     s->cancel_inflight = false;
+    s->gen++;
     if (s->state != SLOT_FREE) {
         s->state = SLOT_FREE;
         if (eng->active_slots > 0U) {
@@ -535,10 +528,83 @@ static void release_slot(struct DaemonEngine eng[restrict static 1],
                          1)) {
         return 0;
     }
-    if (uring_sq_space_left(ring) >= need) {
+    ring->sq_head_cached = atomic_load_explicit(ring->sq_head, memory_order_acquire);
+    if (ring->sq_entries - (ring->sq_tail_cached - ring->sq_head_cached) >= need) {
         return 0;
     }
-    return uring_submit_and_wait(ring, 0, -1, 0);
+    int rc = uring_submit_and_wait(ring, 0, -1, 0);
+    if (rc < 0) {
+        return rc;
+    }
+    if (__builtin_expect(ring->sq_entries - (ring->sq_tail_cached - ring->sq_head_cached) < need,
+                         0)) {
+        return -ENOSPC;
+    }
+    return rc;
+}
+
+/* Fast inlined SQE helpers avoiding cross-TU call overhead on the critical reactor path. */
+[[nodiscard]] static inline struct K618UringSqe *
+eng_get_sqe_fast(struct Uring ring[restrict static 1])
+{
+    uint32_t next = ring->sq_tail_cached;
+    struct K618UringSqe *sqe = &ring->sqes[next & ring->sq_mask];
+    *sqe = (struct K618UringSqe){};
+    ring->sq_tail_cached = next + 1U;
+    ring->sq_pending++;
+    return sqe;
+}
+
+static inline void eng_prep_recv(struct K618UringSqe sqe[restrict static 1], int fd, void *buf,
+                                 uint32_t len, uint32_t msg_flags, uint16_t ioprio,
+                                 uint8_t sqe_flags, uint64_t user_data)
+{
+    sqe->opcode = URING_OP_RECV;
+    sqe->flags = sqe_flags;
+    sqe->ioprio = ioprio;
+    sqe->fd = fd;
+    sqe->addr = (uint64_t)(uintptr_t)buf;
+    sqe->len = len;
+    sqe->msg_flags = msg_flags;
+    sqe->user_data = user_data;
+}
+
+static inline void eng_prep_send(struct K618UringSqe sqe[restrict static 1], int fd,
+                                 const void *buf, uint32_t len, uint32_t msg_flags, uint16_t ioprio,
+                                 uint8_t sqe_flags, uint64_t user_data)
+{
+    sqe->opcode = URING_OP_SEND;
+    sqe->flags = sqe_flags;
+    sqe->ioprio = ioprio;
+    sqe->fd = fd;
+    sqe->addr = (uint64_t)(uintptr_t)buf;
+    sqe->len = len;
+    sqe->msg_flags = msg_flags;
+    sqe->user_data = user_data;
+}
+
+static inline void eng_prep_setsockopt(struct K618UringSqe sqe[restrict static 1], int fd,
+                                       int level, int optname, const void *optval, uint32_t optlen,
+                                       uint8_t sqe_flags, uint64_t user_data)
+{
+    sqe->opcode = URING_OP_URING_CMD;
+    sqe->flags = sqe_flags;
+    sqe->fd = fd;
+    sqe->cmd_op = URING_SOCK_OP_SETSOCKOPT;
+    sqe->level = (uint32_t)level;
+    sqe->optname = (uint32_t)optname;
+    sqe->user_data = user_data;
+    sqe->optlen = optlen;
+    sqe->optval = (uint64_t)(uintptr_t)optval;
+}
+
+static inline void eng_prep_close(struct K618UringSqe sqe[restrict static 1], int fd,
+                                  uint8_t sqe_flags, uint64_t user_data)
+{
+    sqe->opcode = URING_OP_CLOSE;
+    sqe->flags = sqe_flags;
+    sqe->fd = fd;
+    sqe->user_data = user_data;
 }
 
 /*
@@ -595,23 +661,22 @@ static void submit_error_finalize(struct DaemonEngine eng[restrict static 1], ui
         s->done_nl_len = (uint32_t)genl_encode_done(sizeof(s->done_nl_buf), s->done_nl_buf,
                                                     eng->genl_fam.family_id, ++eng->nl_seq,
                                                     s->sockfd, s->err_code, 0, false);
-        (void)ensure_sq_space(&eng->ring, 2);
-        struct K618UringSqe *sqe_done = uring_get_sqe(&eng->ring);
-        struct K618UringSqe *sqe_close = uring_get_sqe(&eng->ring);
-        if (sqe_done != nullptr && sqe_close != nullptr && s->done_nl_len > 0) {
-            uring_prep_send(sqe_done, FIXED_NL_RPC, s->done_nl_buf, s->done_nl_len, 0, 0,
-                            URING_SQE_FIXED_FILE | URING_SQE_IO_LINK | URING_SQE_CQE_SKIP_SUCCESS,
-                            pack_tag(TAG_ERR_DONE, s->gen, slot_idx));
-            uring_prep_close(sqe_close, s->sockfd, 0, pack_tag(TAG_ERR_CLOSE, s->gen, slot_idx));
+        if (s->done_nl_len > 0U && ensure_sq_space(&eng->ring, 2) >= 0) {
+            struct K618UringSqe *sqe_done = eng_get_sqe_fast(&eng->ring);
+            struct K618UringSqe *sqe_close = eng_get_sqe_fast(&eng->ring);
+            eng_prep_send(sqe_done, FIXED_NL_RPC, s->done_nl_buf, s->done_nl_len,
+                          (uint32_t)MSG_NOSIGNAL, 0,
+                          URING_SQE_FIXED_FILE | URING_SQE_IO_LINK | URING_SQE_CQE_SKIP_SUCCESS,
+                          pack_tag(TAG_ERR_DONE, s->gen, slot_idx));
+            eng_prep_close(sqe_close, s->sockfd, 0, pack_tag(TAG_ERR_CLOSE, s->gen, slot_idx));
             eng->wave_finals++;
             return;
         }
     }
 
-    (void)ensure_sq_space(&eng->ring, 1);
-    struct K618UringSqe *sqe_close = uring_get_sqe(&eng->ring);
-    if (sqe_close != nullptr) {
-        uring_prep_close(sqe_close, s->sockfd, 0, pack_tag(TAG_ERR_CLOSE, s->gen, slot_idx));
+    if (ensure_sq_space(&eng->ring, 1) >= 0) {
+        struct K618UringSqe *sqe_close = eng_get_sqe_fast(&eng->ring);
+        eng_prep_close(sqe_close, s->sockfd, 0, pack_tag(TAG_ERR_CLOSE, s->gen, slot_idx));
         eng->wave_finals++;
     } else {
         close(s->sockfd);
@@ -664,79 +729,83 @@ static void submit_ok_finalize_chain(struct DaemonEngine eng[restrict static 1],
     }
     if (!s->is_bench_slot) {
         chain_len += 2U; /* SEND(DONE) + CLOSE(fd) */
-        s->done_nl_len = (uint32_t)genl_encode_done(sizeof(s->done_nl_buf), s->done_nl_buf,
-                                                    eng->genl_fam.family_id, ++eng->nl_seq,
-                                                    s->sockfd, 0, remote_auth, false);
+        if (s->done_nl_len == 0U) {
+            s->done_nl_len = (uint32_t)genl_encode_done(sizeof(s->done_nl_buf), s->done_nl_buf,
+                                                        eng->genl_fam.family_id, ++eng->nl_seq,
+                                                        s->sockfd, 0, remote_auth, false);
+        }
         if (s->done_nl_len == 0U) {
             submit_error_finalize(eng, slot_idx, EIO);
+            TracyCZoneEnd(zone);
             return;
         }
     }
 
     if (ensure_sq_space(&eng->ring, chain_len) < 0) {
         submit_error_finalize(eng, slot_idx, ENOMEM);
+        TracyCZoneEnd(zone);
         return;
     }
 
+    bool expect_no_pad = eng->cfg.expect_no_pad;
+    bool is_bench = s->is_bench_slot;
+    s->final_drain_len = drain_bytes;
+    s->final_send_len = has_final_send ? (s->tx_len - s->tx_sent) : 0U;
+    s->final_last_tag =
+        !is_bench ? TAG_FINAL_CLOSE : (expect_no_pad ? TAG_FINAL_NOPAD : TAG_FINAL_RX);
+
     constexpr uint8_t link_skip = URING_SQE_IO_LINK | URING_SQE_CQE_SKIP_SUCCESS;
-    uint32_t idx = 0;
 
     if (drain_bytes > 0U) {
-        struct K618UringSqe *sqe = uring_get_sqe(&eng->ring);
-        uring_prep_recv(sqe, s->sockfd, s->rx_buf, drain_bytes, MSG_TRUNC, 0, link_skip,
-                        pack_tag(TAG_FINAL_DRAIN, s->gen, slot_idx));
-        idx++;
+        struct K618UringSqe *sqe = eng_get_sqe_fast(&eng->ring);
+        eng_prep_recv(sqe, s->sockfd, s->rx_buf, drain_bytes, (uint32_t)(MSG_TRUNC | MSG_WAITALL),
+                      0, link_skip, pack_tag(TAG_FINAL_DRAIN, s->gen, slot_idx));
     }
 
     if (has_final_send) {
-        struct K618UringSqe *sqe = uring_get_sqe(&eng->ring);
-        uring_prep_send(sqe, s->sockfd, s->tx_buf + s->tx_sent, s->tx_len - s->tx_sent, MSG_WAITALL,
-                        0, link_skip, pack_tag(TAG_FINAL_SEND, s->gen, slot_idx));
-        s->tx_sent = s->tx_len;
+        struct K618UringSqe *sqe = eng_get_sqe_fast(&eng->ring);
+        eng_prep_send(sqe, s->sockfd, s->tx_buf + s->tx_sent, s->final_send_len,
+                      (uint32_t)(MSG_WAITALL | MSG_NOSIGNAL), 0, link_skip,
+                      pack_tag(TAG_FINAL_SEND, s->gen, slot_idx));
         eng->wave_sends++;
-        idx++;
     }
 
     {
-        struct K618UringSqe *sqe = uring_get_sqe(&eng->ring);
-        uring_prep_setsockopt(sqe, s->sockfd, K618_SOL_TCP, K618_TCP_ULP, s->ulp_name, 4, link_skip,
-                              pack_tag(TAG_FINAL_ULP, s->gen, slot_idx));
-        idx++;
+        struct K618UringSqe *sqe = eng_get_sqe_fast(&eng->ring);
+        eng_prep_setsockopt(sqe, s->sockfd, K618_SOL_TCP, K618_TCP_ULP, g_ulp_tls_name, 4,
+                            link_skip, pack_tag(TAG_FINAL_ULP, s->gen, slot_idx));
     }
 
     {
-        struct K618UringSqe *sqe = uring_get_sqe(&eng->ring);
-        uring_prep_setsockopt(sqe, s->sockfd, K618_SOL_TLS, KTLS_OPT_TX, &s->hs_res.tx_blob.u,
-                              s->hs_res.tx_blob.len, link_skip,
-                              pack_tag(TAG_FINAL_TX, s->gen, slot_idx));
-        idx++;
+        struct K618UringSqe *sqe = eng_get_sqe_fast(&eng->ring);
+        eng_prep_setsockopt(sqe, s->sockfd, K618_SOL_TLS, KTLS_OPT_TX, &s->hs_res.tx_blob.u,
+                            s->hs_res.tx_blob.len, link_skip,
+                            pack_tag(TAG_FINAL_TX, s->gen, slot_idx));
     }
 
     {
-        bool is_last = (idx + 1U == chain_len);
-        struct K618UringSqe *sqe = uring_get_sqe(&eng->ring);
-        uring_prep_setsockopt(sqe, s->sockfd, K618_SOL_TLS, KTLS_OPT_RX, &s->hs_res.rx_blob.u,
-                              s->hs_res.rx_blob.len, is_last ? 0 : link_skip,
-                              pack_tag(TAG_FINAL_RX, s->gen, slot_idx));
-        idx++;
+        uint8_t rx_flags = (is_bench && !expect_no_pad) ? 0U : link_skip;
+        struct K618UringSqe *sqe = eng_get_sqe_fast(&eng->ring);
+        eng_prep_setsockopt(sqe, s->sockfd, K618_SOL_TLS, KTLS_OPT_RX, &s->hs_res.rx_blob.u,
+                            s->hs_res.rx_blob.len, rx_flags,
+                            pack_tag(TAG_FINAL_RX, s->gen, slot_idx));
     }
 
-    if (eng->cfg.expect_no_pad) {
-        bool is_last = (idx + 1U == chain_len);
-        struct K618UringSqe *sqe = uring_get_sqe(&eng->ring);
-        uring_prep_setsockopt(sqe, s->sockfd, K618_SOL_TLS, KTLS_OPT_RX_EXPECT_NO_PAD,
-                              &s->no_pad_val, sizeof(s->no_pad_val), is_last ? 0 : link_skip,
-                              pack_tag(TAG_FINAL_NOPAD, s->gen, slot_idx));
-        idx++;
+    if (expect_no_pad) {
+        uint8_t nopad_flags = is_bench ? 0U : link_skip;
+        struct K618UringSqe *sqe = eng_get_sqe_fast(&eng->ring);
+        eng_prep_setsockopt(sqe, s->sockfd, K618_SOL_TLS, KTLS_OPT_RX_EXPECT_NO_PAD, &g_no_pad_one,
+                            sizeof(g_no_pad_one), nopad_flags,
+                            pack_tag(TAG_FINAL_NOPAD, s->gen, slot_idx));
     }
 
-    if (!s->is_bench_slot) {
-        struct K618UringSqe *sqe_done = uring_get_sqe(&eng->ring);
-        uring_prep_send(sqe_done, FIXED_NL_RPC, s->done_nl_buf, s->done_nl_len, 0, 0,
-                        (uint8_t)(URING_SQE_FIXED_FILE | link_skip),
-                        pack_tag(TAG_FINAL_DONE, s->gen, slot_idx));
-        struct K618UringSqe *sqe_close = uring_get_sqe(&eng->ring);
-        uring_prep_close(sqe_close, s->sockfd, 0, pack_tag(TAG_FINAL_CLOSE, s->gen, slot_idx));
+    if (!is_bench) {
+        struct K618UringSqe *sqe_done = eng_get_sqe_fast(&eng->ring);
+        eng_prep_send(sqe_done, FIXED_NL_RPC, s->done_nl_buf, s->done_nl_len,
+                      (uint32_t)MSG_NOSIGNAL, 0, (uint8_t)(URING_SQE_FIXED_FILE | link_skip),
+                      pack_tag(TAG_FINAL_DONE, s->gen, slot_idx));
+        struct K618UringSqe *sqe_close = eng_get_sqe_fast(&eng->ring);
+        eng_prep_close(sqe_close, s->sockfd, 0, pack_tag(TAG_FINAL_CLOSE, s->gen, slot_idx));
     }
 
     eng->wave_finals++;
@@ -744,8 +813,26 @@ static void submit_ok_finalize_chain(struct DaemonEngine eng[restrict static 1],
 }
 
 /* ============================================================================
- * Handshake State Advancement (MSG_PEEK + MSG_TRUNC + Split-Record Exact Mode)
+ * Handshake State Advancement (Direct CH + MSG_PEEK/MSG_TRUNC + Split-Record Exact Mode)
  * ============================================================================ */
+
+static void arm_direct_recv(struct DaemonEngine eng[restrict static 1], uint32_t slot_idx)
+{
+    struct HandshakeSlot *s = &eng->slots[slot_idx];
+    if (ensure_sq_space(&eng->ring, 1) < 0) {
+        submit_error_finalize(eng, slot_idx, ENOMEM);
+        return;
+    }
+    struct K618UringSqe *sqe = eng_get_sqe_fast(&eng->ring);
+    eng_prep_recv(sqe, s->sockfd, s->rx_buf, (uint32_t)HS_RX_BUF_CAP, 0, 0, 0,
+                  pack_tag(TAG_HS_RECV_PEEK, s->gen, slot_idx));
+    s->rx_mode = RX_MODE_DIRECT;
+    s->rx_len = 0;
+    s->rx_pos = 0;
+    s->linked_drain_len = 0;
+    s->linked_send = false;
+    s->recv_inflight = true;
+}
 
 static void arm_peek_recv(struct DaemonEngine eng[restrict static 1], uint32_t slot_idx,
                           bool with_send, uint32_t drain_first, bool poll_first)
@@ -758,26 +845,30 @@ static void arm_peek_recv(struct DaemonEngine eng[restrict static 1], uint32_t s
         submit_error_finalize(eng, slot_idx, ENOMEM);
         return;
     }
+    /* Order DRAIN before SEND to immediately open sk_rcvbuf window and simplify short-send retry */
+    if (drain_first > 0U) {
+        struct K618UringSqe *sqe_d = eng_get_sqe_fast(&eng->ring);
+        eng_prep_recv(sqe_d, s->sockfd, s->rx_buf, drain_first, (uint32_t)(MSG_TRUNC | MSG_WAITALL),
+                      0, URING_SQE_IO_LINK | URING_SQE_CQE_SKIP_SUCCESS,
+                      pack_tag(TAG_HS_RECV_DRAIN, s->gen, slot_idx));
+    }
     if (with_send) {
-        struct K618UringSqe *sqe_s = uring_get_sqe(&eng->ring);
-        uring_prep_send(sqe_s, s->sockfd, s->tx_buf + s->tx_sent, s->tx_len - s->tx_sent,
-                        MSG_WAITALL, 0, URING_SQE_IO_LINK | URING_SQE_CQE_SKIP_SUCCESS,
-                        pack_tag(TAG_HS_SEND, s->gen, slot_idx));
+        struct K618UringSqe *sqe_s = eng_get_sqe_fast(&eng->ring);
+        eng_prep_send(sqe_s, s->sockfd, s->tx_buf + s->tx_sent, s->tx_len - s->tx_sent,
+                      (uint32_t)(MSG_WAITALL | MSG_NOSIGNAL), 0,
+                      URING_SQE_IO_LINK | URING_SQE_CQE_SKIP_SUCCESS,
+                      pack_tag(TAG_HS_SEND, s->gen, slot_idx));
         eng->wave_sends++;
     }
-    if (drain_first > 0U) {
-        struct K618UringSqe *sqe_d = uring_get_sqe(&eng->ring);
-        uring_prep_recv(sqe_d, s->sockfd, s->rx_buf, drain_first, MSG_TRUNC, 0,
-                        URING_SQE_IO_LINK | URING_SQE_CQE_SKIP_SUCCESS,
-                        pack_tag(TAG_HS_RECV_DRAIN, s->gen, slot_idx));
-    }
-    struct K618UringSqe *sqe_p = uring_get_sqe(&eng->ring);
-    uring_prep_recv(sqe_p, s->sockfd, s->rx_buf, (uint32_t)HS_RX_BUF_CAP, MSG_PEEK, ioprio, 0,
-                    pack_tag(TAG_HS_RECV_PEEK, s->gen, slot_idx));
+    struct K618UringSqe *sqe_p = eng_get_sqe_fast(&eng->ring);
+    eng_prep_recv(sqe_p, s->sockfd, s->rx_buf, (uint32_t)HS_RX_BUF_CAP, MSG_PEEK, ioprio, 0,
+                  pack_tag(TAG_HS_RECV_PEEK, s->gen, slot_idx));
 
     s->rx_mode = RX_MODE_PEEK;
     s->rx_len = 0;
     s->rx_pos = 0;
+    s->linked_drain_len = drain_first;
+    s->linked_send = with_send;
     s->recv_inflight = true;
 }
 
@@ -786,7 +877,7 @@ static void arm_exact_recv(struct DaemonEngine eng[restrict static 1], uint32_t 
                            uint32_t buf_offset)
 {
     struct HandshakeSlot *s = &eng->slots[slot_idx];
-    if (buf_offset + exact_bytes > HS_RX_BUF_CAP) {
+    if (buf_offset + exact_bytes > (uint32_t)HS_RX_BUF_CAP) {
         submit_error_finalize(eng, slot_idx, EMSGSIZE);
         return;
     }
@@ -795,23 +886,29 @@ static void arm_exact_recv(struct DaemonEngine eng[restrict static 1], uint32_t 
         submit_error_finalize(eng, slot_idx, ENOMEM);
         return;
     }
+    if (drain_first > 0U) {
+        struct K618UringSqe *sqe_d = eng_get_sqe_fast(&eng->ring);
+        eng_prep_recv(sqe_d, s->sockfd, s->rx_buf, drain_first, (uint32_t)(MSG_TRUNC | MSG_WAITALL),
+                      0, URING_SQE_IO_LINK | URING_SQE_CQE_SKIP_SUCCESS,
+                      pack_tag(TAG_HS_RECV_DRAIN, s->gen, slot_idx));
+    }
     if (with_send) {
-        struct K618UringSqe *sqe_s = uring_get_sqe(&eng->ring);
-        uring_prep_send(sqe_s, s->sockfd, s->tx_buf + s->tx_sent, s->tx_len - s->tx_sent,
-                        MSG_WAITALL, 0, URING_SQE_IO_LINK | URING_SQE_CQE_SKIP_SUCCESS,
-                        pack_tag(TAG_HS_SEND, s->gen, slot_idx));
+        struct K618UringSqe *sqe_s = eng_get_sqe_fast(&eng->ring);
+        eng_prep_send(sqe_s, s->sockfd, s->tx_buf + s->tx_sent, s->tx_len - s->tx_sent,
+                      (uint32_t)(MSG_WAITALL | MSG_NOSIGNAL), 0,
+                      URING_SQE_IO_LINK | URING_SQE_CQE_SKIP_SUCCESS,
+                      pack_tag(TAG_HS_SEND, s->gen, slot_idx));
         eng->wave_sends++;
     }
-    if (drain_first > 0U) {
-        struct K618UringSqe *sqe_d = uring_get_sqe(&eng->ring);
-        uring_prep_recv(sqe_d, s->sockfd, s->rx_buf, drain_first, MSG_TRUNC, 0,
-                        URING_SQE_IO_LINK | URING_SQE_CQE_SKIP_SUCCESS,
-                        pack_tag(TAG_HS_RECV_DRAIN, s->gen, slot_idx));
-    }
-    struct K618UringSqe *sqe_r = uring_get_sqe(&eng->ring);
-    uring_prep_recv(sqe_r, s->sockfd, s->rx_buf + buf_offset, exact_bytes, MSG_WAITALL, 0, 0,
-                    pack_tag(TAG_HS_RECV_EXACT, s->gen, slot_idx));
+    struct K618UringSqe *sqe_r = eng_get_sqe_fast(&eng->ring);
+    eng_prep_recv(sqe_r, s->sockfd, s->rx_buf + buf_offset, exact_bytes, MSG_WAITALL, 0, 0,
+                  pack_tag(TAG_HS_RECV_EXACT, s->gen, slot_idx));
+
     s->rx_mode = RX_MODE_EXACT;
+    s->exact_base_len = buf_offset;
+    s->exact_req_len = exact_bytes;
+    s->linked_drain_len = drain_first;
+    s->linked_send = with_send;
     s->recv_inflight = true;
 }
 
@@ -831,60 +928,122 @@ static void advance_handshake(struct DaemonEngine eng[restrict static 1], uint32
 
     /*
      * Fast path: a TLS 1.3 server cannot advance before receiving ClientHello.
-     * Skip the wasted initial conn_step() call and arm PEEK immediately.
+     * Use direct non-peek RECV for Flight 1 to save 1 MSG_TRUNC drain SQE per handshake.
      */
     if (!s->stepped && s->role == TLS_ROLE_SERVER && s->rx_len == 0U) {
         if (!s->recv_inflight) {
-            arm_peek_recv(eng, slot_idx, false, 0, false);
+            arm_direct_recv(eng, slot_idx);
         }
         return;
     }
-    s->stepped = true;
 
-    struct TlsBuffer rx = {
-        .data = s->rx_buf,
-        .len = s->rx_len,
-        .pos = s->rx_pos,
-        .cap = HS_RX_BUF_CAP,
-    };
-    struct TlsBuffer tx = {
-        .data = s->tx_buf,
-        .len = s->tx_len,
-        .pos = 0,
-        .cap = HS_TX_BUF_CAP,
-    };
-
-    enum TlsStepStatus st = eng->tls_ops->conn_step(s->tls_conn, &rx, &tx, &s->hs_res);
-    uint32_t consumed_this_step = (uint32_t)(rx.pos - s->rx_pos);
-    s->rx_pos = (uint32_t)rx.pos;
-    s->tx_len = (uint32_t)tx.len;
-
-    if (__builtin_expect(st == TLS_STEP_ERROR, 0)) {
-        submit_error_finalize(eng, slot_idx, s->hs_res.positive_errno);
-        return;
+    /* Scan complete TLS record boundaries once; rx_buf/rx_len are invariant across steps. */
+    uint32_t scan = s->rx_pos;
+    bool invalid_hdr = false;
+    while (s->rx_len - scan >= 5U) {
+        const uint8_t *hdr = s->rx_buf + scan;
+        uint8_t ctype = hdr[0];
+        uint32_t rlen = ((uint32_t)hdr[3] << 8) | (uint32_t)hdr[4];
+        if (__builtin_expect(ctype < 0x14U || ctype > 0x17U || rlen > (uint32_t)HS_MAX_RECORD_LEN,
+                             0)) {
+            invalid_hdr = true;
+            break;
+        }
+        uint32_t rec_total = 5U + rlen;
+        if (s->rx_len - scan < rec_total) {
+            break;
+        }
+        scan += rec_total;
     }
 
-    if (st == TLS_STEP_COMPLETE) {
-        s->handshake_complete = true;
-        s->pending_drain = (s->rx_mode == RX_MODE_PEEK) ? s->rx_pos : 0U;
-        if (s->send_inflight || s->recv_inflight) {
+    bool force_raw_step = false;
+    for (;;) {
+        bool run_raw = invalid_hdr && (scan == s->rx_pos || force_raw_step);
+        bool should_step = !s->stepped || s->want_write || (scan > s->rx_pos) || run_raw;
+        if (!should_step) {
+            break;
+        }
+
+        uint32_t feed_len = run_raw ? s->rx_len : scan;
+        bool was_stepped = s->stepped;
+        s->stepped = true;
+        s->want_write = false;
+        force_raw_step = false;
+
+        struct TlsBuffer rx = {
+            .data = s->rx_buf,
+            .len = feed_len,
+            .pos = s->rx_pos,
+            .cap = HS_RX_BUF_CAP,
+        };
+        struct TlsBuffer tx = {
+            .data = s->tx_buf,
+            .len = s->tx_len,
+            .pos = 0,
+            .cap = HS_TX_BUF_CAP,
+        };
+
+        enum TlsStepStatus st = eng->tls_ops->conn_step(s->tls_conn, &rx, &tx, &s->hs_res);
+        uint32_t consumed = (uint32_t)(rx.pos - s->rx_pos);
+        s->rx_pos = (uint32_t)rx.pos;
+        s->tx_len = (uint32_t)tx.len;
+
+        if (__builtin_expect(st == TLS_STEP_ERROR, 0)) {
+            submit_error_finalize(eng, slot_idx, s->hs_res.positive_errno);
             return;
         }
-        submit_ok_finalize_chain(eng, slot_idx, s->pending_drain);
-        return;
+
+        if (st == TLS_STEP_COMPLETE) {
+            s->handshake_complete = true;
+            s->pending_drain = (s->rx_mode == RX_MODE_PEEK) ? s->rx_pos : 0U;
+            if (s->send_inflight || s->recv_inflight) {
+                return;
+            }
+            submit_ok_finalize_chain(eng, slot_idx, s->pending_drain);
+            return;
+        }
+
+        if (st == TLS_STEP_WANT_WRITE) {
+            s->want_write = true;
+            break;
+        }
+
+        if (run_raw) {
+            if (consumed == 0U && s->tx_len == s->tx_sent) {
+                submit_error_finalize(eng, slot_idx, EACCES);
+                return;
+            }
+            break;
+        }
+        if (s->rx_pos < scan) {
+            if (consumed > 0U) {
+                continue;
+            }
+            if (was_stepped && s->tx_len == s->tx_sent) {
+                submit_error_finalize(eng, slot_idx, EACCES);
+                return;
+            }
+            break;
+        }
+        if (invalid_hdr) {
+            force_raw_step = true;
+            continue;
+        }
+        break;
     }
 
-    bool has_tx = s->tx_len > s->tx_sent && !s->send_inflight;
+    bool has_tx = (s->tx_len > s->tx_sent) && !s->send_inflight && !s->linked_send;
 
-    if (st == TLS_STEP_WANT_WRITE || (has_tx && s->recv_inflight)) {
+    if (s->want_write || (has_tx && s->recv_inflight)) {
         if (has_tx) {
             if (ensure_sq_space(&eng->ring, 1) < 0) {
                 submit_error_finalize(eng, slot_idx, ENOMEM);
                 return;
             }
-            struct K618UringSqe *sqe = uring_get_sqe(&eng->ring);
-            uring_prep_send(sqe, s->sockfd, s->tx_buf + s->tx_sent, s->tx_len - s->tx_sent,
-                            MSG_WAITALL, 0, 0, pack_tag(TAG_HS_SEND, s->gen, slot_idx));
+            struct K618UringSqe *sqe = eng_get_sqe_fast(&eng->ring);
+            eng_prep_send(sqe, s->sockfd, s->tx_buf + s->tx_sent, s->tx_len - s->tx_sent,
+                          (uint32_t)(MSG_WAITALL | MSG_NOSIGNAL), 0, 0,
+                          pack_tag(TAG_HS_SEND, s->gen, slot_idx));
             s->send_inflight = true;
             eng->wave_sends++;
         }
@@ -895,63 +1054,36 @@ static void advance_handshake(struct DaemonEngine eng[restrict static 1], uint32
         return;
     }
 
-    if (s->rx_mode == RX_MODE_PEEK) {
-        if (s->rx_len == 0U) {
-            arm_peek_recv(eng, slot_idx, has_tx, 0, has_tx);
-            return;
-        }
-        if (__builtin_expect(s->rx_pos == s->rx_len, 1)) {
-            arm_peek_recv(eng, slot_idx, has_tx, s->rx_pos, has_tx);
-            return;
-        }
-
-        uint32_t rem = s->rx_len - s->rx_pos;
-        uint32_t need = 5U;
-        if (rem >= 5U) {
-            const uint8_t *hdr = s->rx_buf + s->rx_pos;
-            uint32_t rec_len = ((uint32_t)hdr[3] << 8) | (uint32_t)hdr[4];
-            if (rec_len > HS_MAX_RECORD_LEN) {
-                submit_error_finalize(eng, slot_idx, EACCES);
-                return;
-            }
-            need = 5U + rec_len;
-        }
-        uint32_t drain = s->rx_pos;
-        s->rx_len = 0;
-        s->rx_pos = 0;
-        arm_exact_recv(eng, slot_idx, has_tx, drain, need, 0);
+    if (__builtin_expect(s->rx_pos >= s->rx_len, 1)) {
+        uint32_t drain = (s->rx_mode == RX_MODE_PEEK) ? s->rx_pos : 0U;
+        arm_peek_recv(eng, slot_idx, has_tx, drain, has_tx);
         return;
     }
 
-    if (s->rx_pos == s->rx_len) {
-        arm_peek_recv(eng, slot_idx, has_tx, 0, has_tx);
-        return;
-    }
-
+    /* Partial TLS record at s->rx_buf + s->rx_pos: drain peeked bytes & exact-read remainder */
     uint32_t rem = s->rx_len - s->rx_pos;
+    uint32_t need_total = 5U;
+    if (rem >= 5U) {
+        const uint8_t *hdr = s->rx_buf + s->rx_pos;
+        uint32_t rlen = ((uint32_t)hdr[3] << 8) | (uint32_t)hdr[4];
+        if (__builtin_expect(rlen > (uint32_t)HS_MAX_RECORD_LEN, 0)) {
+            submit_error_finalize(eng, slot_idx, EACCES);
+            return;
+        }
+        need_total = 5U + rlen;
+    }
+    if (__builtin_expect(need_total <= rem, 0)) {
+        submit_error_finalize(eng, slot_idx, EACCES);
+        return;
+    }
+
+    uint32_t drain = (s->rx_mode == RX_MODE_PEEK) ? s->rx_len : 0U;
     if (s->rx_pos > 0U) {
         memmove(s->rx_buf, s->rx_buf + s->rx_pos, rem);
     }
     s->rx_len = rem;
-    s->rx_pos = 0;
-
-    if (rem < 5U) {
-        arm_exact_recv(eng, slot_idx, has_tx, 0, 5U - rem, rem);
-    } else {
-        uint32_t rec_len = ((uint32_t)s->rx_buf[3] << 8) | (uint32_t)s->rx_buf[4];
-        if (rec_len > HS_MAX_RECORD_LEN) {
-            submit_error_finalize(eng, slot_idx, EACCES);
-            return;
-        }
-        uint32_t total = 5U + rec_len;
-        if (total <= rem) {
-            if (consumed_this_step == 0U && !has_tx) {
-                submit_error_finalize(eng, slot_idx, EACCES);
-            }
-            return;
-        }
-        arm_exact_recv(eng, slot_idx, has_tx, 0, total - rem, rem);
-    }
+    s->rx_pos = 0U;
+    arm_exact_recv(eng, slot_idx, has_tx, drain, need_total - rem, rem);
 }
 
 /* ============================================================================
@@ -1168,18 +1300,22 @@ static void handle_slot_cqe(struct DaemonEngine eng[restrict static 1],
     switch (kind) {
     case TAG_HS_RECV_PEEK:
         s->recv_inflight = false;
-        if (!s->send_inflight) {
+        s->linked_drain_len = 0;
+        if (s->linked_send) {
+            s->linked_send = false;
             s->tx_len = 0;
             s->tx_sent = 0;
         }
-        if (__builtin_expect(s->state == SLOT_CANCELING, 0)) {
-            if (!s->send_inflight && !s->cancel_inflight) {
-                submit_error_finalize(eng, slot_idx, s->err_code);
+        if (__builtin_expect(s->state != SLOT_ACTIVE || cqe->res <= 0, 0)) {
+            if (s->state == SLOT_CANCELING) {
+                if (!s->send_inflight && !s->cancel_inflight) {
+                    submit_error_finalize(eng, slot_idx, s->err_code);
+                }
+                return;
             }
-            return;
-        }
-        if (__builtin_expect(cqe->res <= 0, 0)) {
-            submit_error_finalize(eng, slot_idx, cqe->res == 0 ? EACCES : EIO);
+            if (s->state == SLOT_ACTIVE) {
+                submit_error_finalize(eng, slot_idx, cqe->res == 0 ? EACCES : EIO);
+            }
             return;
         }
         s->rx_len = (uint32_t)cqe->res;
@@ -1195,13 +1331,42 @@ static void handle_slot_cqe(struct DaemonEngine eng[restrict static 1],
     case TAG_FINAL_NOPAD:
     case TAG_FINAL_DONE:
     case TAG_FINAL_CLOSE:
-        if (__builtin_expect(cqe->res < 0, 0)) {
-            if (eng->cfg.log_level >= 2) {
-                fprintf(stderr, "[kettles] final chain fail slot=%u kind=%u res=%d (%s)\n",
-                        slot_idx, (unsigned)kind, cqe->res, strerror(-cqe->res));
-                (void)fflush(stderr);
+        if (__builtin_expect(s->state != SLOT_FINALIZING_OK, 0)) {
+            return;
+        }
+        if (__builtin_expect(kind != s->final_last_tag || cqe->res < 0, 0)) {
+            if (cqe->res < 0) {
+                if (eng->cfg.log_level >= 2) {
+                    fprintf(stderr, "[kettles] final chain fail slot=%u kind=%u res=%d (%s)\n",
+                            slot_idx, (unsigned)kind, cqe->res, strerror(-cqe->res));
+                    (void)fflush(stderr);
+                }
+                s->gen++;
+                submit_error_finalize(eng, slot_idx, (uint32_t)(-cqe->res));
+                return;
             }
-            submit_error_finalize(eng, slot_idx, (uint32_t)(-cqe->res));
+            if (kind == TAG_FINAL_DRAIN && (uint32_t)cqe->res < s->final_drain_len) {
+                if (cqe->res == 0) {
+                    s->gen++;
+                    submit_error_finalize(eng, slot_idx, EACCES);
+                    return;
+                }
+                uint32_t rem_drain = s->final_drain_len - (uint32_t)cqe->res;
+                s->gen++;
+                submit_ok_finalize_chain(eng, slot_idx, rem_drain);
+                return;
+            }
+            if (kind == TAG_FINAL_SEND && (uint32_t)cqe->res < s->final_send_len) {
+                if (cqe->res == 0) {
+                    s->gen++;
+                    submit_error_finalize(eng, slot_idx, EIO);
+                    return;
+                }
+                s->tx_sent += (uint32_t)cqe->res;
+                s->gen++;
+                submit_ok_finalize_chain(eng, slot_idx, 0U);
+                return;
+            }
             return;
         }
         eng->stat_succeeded++;
@@ -1251,9 +1416,10 @@ static void handle_slot_cqe(struct DaemonEngine eng[restrict static 1],
                     submit_error_finalize(eng, slot_idx, ENOMEM);
                     return;
                 }
-                struct K618UringSqe *sqe = uring_get_sqe(&eng->ring);
-                uring_prep_send(sqe, s->sockfd, s->tx_buf + s->tx_sent, s->tx_len - s->tx_sent,
-                                MSG_WAITALL, 0, 0, pack_tag(TAG_HS_SEND, s->gen, slot_idx));
+                struct K618UringSqe *sqe = eng_get_sqe_fast(&eng->ring);
+                eng_prep_send(sqe, s->sockfd, s->tx_buf + s->tx_sent, s->tx_len - s->tx_sent,
+                              (uint32_t)(MSG_WAITALL | MSG_NOSIGNAL), 0, 0,
+                              pack_tag(TAG_HS_SEND, s->gen, slot_idx));
                 s->send_inflight = true;
                 eng->wave_sends++;
                 return;
@@ -1263,22 +1429,64 @@ static void handle_slot_cqe(struct DaemonEngine eng[restrict static 1],
             advance_handshake(eng, slot_idx);
             return;
         }
-        if (s->state != SLOT_CANCELING) {
-            s->state = SLOT_CANCELING;
-            s->err_code = EIO;
+        if (s->linked_send) {
+            s->linked_send = false;
+            s->linked_drain_len = 0;
+            if (s->state == SLOT_CANCELING) {
+                return;
+            }
+            /* Linked RECV was canceled by io_fail_links; bump gen to discard its -ECANCELED CQE */
+            s->recv_inflight = false;
+            s->gen++;
+            if (cqe->res <= 0) {
+                submit_error_finalize(eng, slot_idx, EIO);
+                return;
+            }
+            s->tx_sent += (uint32_t)cqe->res;
+            bool more_tx = s->tx_sent < s->tx_len;
+            if (!more_tx) {
+                s->tx_len = 0;
+                s->tx_sent = 0;
+            }
+            if (s->rx_mode == RX_MODE_EXACT) {
+                arm_exact_recv(eng, slot_idx, more_tx, 0U, s->exact_req_len, s->exact_base_len);
+            } else {
+                arm_peek_recv(eng, slot_idx, more_tx, 0U, more_tx);
+            }
+            return;
         }
         return;
 
     case TAG_HS_RECV_DRAIN:
-        if (s->state != SLOT_CANCELING) {
-            s->state = SLOT_CANCELING;
-            s->err_code = EIO;
+        if (s->state == SLOT_CANCELING) {
+            return;
+        }
+        if (s->state == SLOT_ACTIVE) {
+            bool had_send = s->linked_send;
+            uint32_t prev_drain = s->linked_drain_len;
+            s->linked_send = false;
+            s->linked_drain_len = 0;
+            s->recv_inflight = false;
+            s->gen++;
+            if (cqe->res <= 0 || (uint32_t)cqe->res >= prev_drain) {
+                submit_error_finalize(eng, slot_idx, EIO);
+                return;
+            }
+            uint32_t rem_drain = prev_drain - (uint32_t)cqe->res;
+            if (s->rx_mode == RX_MODE_EXACT) {
+                arm_exact_recv(eng, slot_idx, had_send, rem_drain, s->exact_req_len,
+                               s->exact_base_len);
+            } else {
+                arm_peek_recv(eng, slot_idx, had_send, rem_drain, had_send);
+            }
         }
         return;
 
     case TAG_HS_RECV_EXACT:
         s->recv_inflight = false;
-        if (!s->send_inflight) {
+        s->linked_drain_len = 0;
+        if (s->linked_send) {
+            s->linked_send = false;
             s->tx_len = 0;
             s->tx_sent = 0;
         }
@@ -1292,7 +1500,8 @@ static void handle_slot_cqe(struct DaemonEngine eng[restrict static 1],
             submit_error_finalize(eng, slot_idx, cqe->res == 0 ? EACCES : EIO);
             return;
         }
-        s->rx_len += (uint32_t)cqe->res;
+        s->rx_len = s->exact_base_len + (uint32_t)cqe->res;
+        s->rx_pos = 0;
         advance_handshake(eng, slot_idx);
         return;
 
@@ -1343,7 +1552,7 @@ static int bench_drain_active_slots(struct DaemonEngine eng[restrict static 1],
         eng->wave_sends = 0;
         eng->wave_finals = 0;
 
-        int eret = uring_submit_and_wait(ring, expected, 5'000'000'000LL, 2000U);
+        int eret = uring_submit_and_wait(ring, expected, 5'000'000'000LL, 50U);
         if (eret < 0 && eret != -EINTR && eret != -ETIME) {
             rc = eret;
             break;
@@ -1362,9 +1571,12 @@ static int bench_drain_active_slots(struct DaemonEngine eng[restrict static 1],
 
         for (uint32_t i = 0; i < avail; ++i) {
             struct K618UringCqe cqe = ring->cqes[(head + i) & mask];
-            uint32_t idx = tag_slot(cqe.user_data);
-            if (idx < eng->max_slots && eng->slots[idx].hs_res.cipher_suite != TLS13_CS_UNKNOWN) {
-                out->cipher_suite = eng->slots[idx].hs_res.cipher_suite;
+            if (__builtin_expect(out->cipher_suite == TLS13_CS_UNKNOWN, 0)) {
+                uint32_t idx = tag_slot(cqe.user_data);
+                if (idx < eng->max_slots &&
+                    eng->slots[idx].hs_res.cipher_suite != TLS13_CS_UNKNOWN) {
+                    out->cipher_suite = eng->slots[idx].hs_res.cipher_suite;
+                }
             }
             handle_slot_cqe(eng, &cqe, latencies, done_pairs, pair_fds_all);
         }
@@ -1577,12 +1789,27 @@ int kettles_run_daemon(const struct KettlesConfig cfg[restrict static 1])
                     const uint8_t *ptr = nullptr;
                     uint16_t bid = 0;
                     uring_pbuf_cqe_slice(&eng.nl_pbuf, cqe, &ptr, &bid);
-                    struct GenlParsedMsg msg = {};
-                    if (genl_parse_message((size_t)cqe->res, ptr, eng.genl_fam.family_id, &msg) ==
-                            0 &&
-                        msg.kind == GENL_MSG_READY &&
-                        msg.ready_handler_class == HS_HANDLER_CLASS_TLSHD) {
-                        submit_nl_accept(&eng);
+                    size_t nl_rem = (size_t)cqe->res;
+                    size_t nl_off = 0U;
+                    while (nl_rem >= sizeof(struct nlmsghdr)) {
+                        struct nlmsghdr nlh = {};
+                        memcpy(&nlh, ptr + nl_off, sizeof(nlh));
+                        if (nlh.nlmsg_len < sizeof(struct nlmsghdr) || nlh.nlmsg_len > nl_rem) {
+                            break;
+                        }
+                        struct GenlParsedMsg msg = {};
+                        if (genl_parse_message(nlh.nlmsg_len, ptr + nl_off, eng.genl_fam.family_id,
+                                               &msg) == 0 &&
+                            msg.kind == GENL_MSG_READY &&
+                            msg.ready_handler_class == HS_HANDLER_CLASS_TLSHD) {
+                            submit_nl_accept(&eng);
+                        }
+                        size_t step = ((size_t)nlh.nlmsg_len + 3U) & ~((size_t)3U);
+                        if (step == 0U || step >= nl_rem) {
+                            break;
+                        }
+                        nl_off += step;
+                        nl_rem -= step;
                     }
                     uring_pbuf_finish_cqe(&eng.nl_pbuf, cqe, bid);
                     pbuf_dirty = true;
@@ -1598,24 +1825,39 @@ int kettles_run_daemon(const struct KettlesConfig cfg[restrict static 1])
                     const uint8_t *ptr = nullptr;
                     uint16_t bid = 0;
                     uring_pbuf_cqe_slice(&eng.nl_pbuf, cqe, &ptr, &bid);
-                    struct GenlParsedMsg msg = {};
-                    if (genl_parse_message((size_t)cqe->res, ptr, eng.genl_fam.family_id, &msg) ==
-                        0) {
-                        if (msg.kind == GENL_MSG_ACCEPT_REPLY) {
-                            if (eng.accept_inflight > 0) {
-                                eng.accept_inflight--;
-                            }
-                            start_accepted_handshake(&eng, &msg.accept);
-                            /* Drain any further queued kernel requests immediately */
-                            submit_nl_accept(&eng);
-                        } else if (msg.kind == GENL_MSG_ERROR) {
-                            if (msg.error == -EAGAIN && eng.accept_inflight > 0) {
-                                eng.accept_inflight--;
-                            } else if (msg.error != 0 && eng.cfg.log_level >= 2) {
-                                fprintf(stderr, "[kettles] netlink error seq=%u err=%d (%s)\n",
-                                        msg.seq, msg.error, strerror(-msg.error));
+                    size_t nl_rem = (size_t)cqe->res;
+                    size_t nl_off = 0U;
+                    while (nl_rem >= sizeof(struct nlmsghdr)) {
+                        struct nlmsghdr nlh = {};
+                        memcpy(&nlh, ptr + nl_off, sizeof(nlh));
+                        if (nlh.nlmsg_len < sizeof(struct nlmsghdr) || nlh.nlmsg_len > nl_rem) {
+                            break;
+                        }
+                        struct GenlParsedMsg msg = {};
+                        if (genl_parse_message(nlh.nlmsg_len, ptr + nl_off, eng.genl_fam.family_id,
+                                               &msg) == 0) {
+                            if (msg.kind == GENL_MSG_ACCEPT_REPLY) {
+                                if (eng.accept_inflight > 0) {
+                                    eng.accept_inflight--;
+                                }
+                                start_accepted_handshake(&eng, &msg.accept);
+                                /* Drain any further queued kernel requests immediately */
+                                submit_nl_accept(&eng);
+                            } else if (msg.kind == GENL_MSG_ERROR) {
+                                if (msg.error == -EAGAIN && eng.accept_inflight > 0) {
+                                    eng.accept_inflight--;
+                                } else if (msg.error != 0 && eng.cfg.log_level >= 2) {
+                                    fprintf(stderr, "[kettles] netlink error seq=%u err=%d (%s)\n",
+                                            msg.seq, msg.error, strerror(-msg.error));
+                                }
                             }
                         }
+                        size_t step = ((size_t)nlh.nlmsg_len + 3U) & ~((size_t)3U);
+                        if (step == 0U || step >= nl_rem) {
+                            break;
+                        }
+                        nl_off += step;
+                        nl_rem -= step;
                     }
                     uring_pbuf_finish_cqe(&eng.nl_pbuf, cqe, bid);
                     pbuf_dirty = true;
@@ -1726,6 +1968,60 @@ out_cleanup:
         eng.tls_ops->ctx_destroy(eng.tls_ctx);
     }
     return rc;
+}
+
+/* ============================================================================
+ * Shared Telemetry & Memory Helpers
+ * ============================================================================ */
+
+void kettles_read_proc_mem_kb(uint64_t rss_kb[restrict static 1],
+                              uint64_t hwm_kb[restrict static 1])
+{
+    *rss_kb = 0;
+    *hwm_kb = 0;
+    FILE *fp = fopen("/proc/self/status", "r");
+    if (fp == nullptr) {
+        return;
+    }
+    char line[256] = {};
+    while (fgets(line, (int)sizeof(line), fp) != nullptr) {
+        if (strncmp(line, "VmRSS:", 6) == 0) {
+            *rss_kb = strtoull(line + 6, nullptr, 10);
+        } else if (strncmp(line, "VmHWM:", 6) == 0) {
+            *hwm_kb = strtoull(line + 6, nullptr, 10);
+        }
+    }
+    (void)fclose(fp);
+}
+
+static int cmp_u64(const void *a, const void *b)
+{
+    uint64_t va = *(const uint64_t *)a;
+    uint64_t vb = *(const uint64_t *)b;
+    return (va > vb) - (va < vb);
+}
+
+void kettles_compute_latency_stats(size_t n, uint64_t *restrict samples_ns,
+                                   struct KettlesBenchReport out[restrict static 1])
+{
+    if (n == 0) {
+        return;
+    }
+    qsort(samples_ns, n, sizeof(uint64_t), cmp_u64);
+    uint64_t sum = 0;
+    for (size_t i = 0; i < n; ++i) {
+        sum += samples_ns[i];
+    }
+    size_t i50 = (n - 1U) * 50U / 100U;
+    size_t i95 = (n - 1U) * 95U / 100U;
+    size_t i99 = (n - 1U) * 99U / 100U;
+    size_t i999 = (n - 1U) * 999U / 1000U;
+
+    out->mean_us = ((double)sum / (double)n) / 1000.0;
+    out->p50_us = (double)samples_ns[i50] / 1000.0;
+    out->p95_us = (double)samples_ns[i95] / 1000.0;
+    out->p99_us = (double)samples_ns[i99] / 1000.0;
+    out->p999_us = (double)samples_ns[i999] / 1000.0;
 }
 
 /* ============================================================================

@@ -22,6 +22,7 @@ struct TlsBackendCtx {
     gnutls_priority_t x509_prio;
     gnutls_priority_t psk_prio;
     char *client_truststore;
+    char *client_crl;
     bool require_alpn_sunrpc;
 };
 
@@ -129,6 +130,7 @@ static void gnutls_ctx_destroy(struct TlsBackendCtx *ctx)
         gnutls_priority_deinit(ctx->psk_prio);
     }
     free(ctx->client_truststore);
+    free(ctx->client_crl);
     free_sized(ctx, sizeof(*ctx));
 }
 
@@ -164,6 +166,13 @@ static int gnutls_ctx_create(const struct TlsBackendConfig cfg[restrict static 1
     if (cfg->client_truststore != nullptr && cfg->client_truststore[0] != '\0') {
         ctx->client_truststore = strdup(cfg->client_truststore);
         if (ctx->client_truststore == nullptr) {
+            gnutls_ctx_destroy(ctx);
+            return -ENOMEM;
+        }
+    }
+    if (cfg->client_crl != nullptr && cfg->client_crl[0] != '\0') {
+        ctx->client_crl = strdup(cfg->client_crl);
+        if (ctx->client_crl == nullptr) {
             gnutls_ctx_destroy(ctx);
             return -ENOMEM;
         }
@@ -343,8 +352,8 @@ static int gnutls_conn_create(struct TlsBackendCtx *ctx,
             if (params->auth_mode == HS_AUTH_X509 && params->override_cert_pem != nullptr &&
                 params->override_privkey_pem != nullptr) {
                 if (gnutls_certificate_allocate_credentials(&c->ephemeral_x509_cred) < 0 ||
-                    load_trust_and_crl(c->ephemeral_x509_cred, ctx->client_truststore, nullptr) !=
-                        0) {
+                    load_trust_and_crl(c->ephemeral_x509_cred, ctx->client_truststore,
+                                       ctx->client_crl) != 0) {
                     gnutls_conn_destroy(c);
                     return -ENOKEY;
                 }
@@ -453,6 +462,19 @@ static enum TlsStepStatus gnutls_conn_step(struct TlsBackendConn *c,
         res->positive_errno = EACCES;
         TracyCZoneEnd(zone);
         return TLS_STEP_ERROR;
+    }
+
+    if (c->ctx->require_alpn_sunrpc) {
+        gnutls_datum_t selected_alpn = {};
+        if (gnutls_alpn_get_selected_protocol(c->session, &selected_alpn) < 0 ||
+            selected_alpn.data == nullptr ||
+            selected_alpn.size != sizeof(KETTLES_ALPN_SUNRPC) - 1U ||
+            memcmp(selected_alpn.data, KETTLES_ALPN_SUNRPC, selected_alpn.size) != 0) {
+            res->error_detail = "ALPN sunrpc required";
+            res->positive_errno = EACCES;
+            TracyCZoneEnd(zone);
+            return TLS_STEP_ERROR;
+        }
     }
 
     /* Server-side optional client cert verification (xprtsec=tls vs xprtsec=mtls) */
