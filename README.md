@@ -198,6 +198,7 @@ sudo systemctl reload kettles
 nix develop                                       # GCC 16 + all 5 TLS libraries + QEMU/NFS tools
 make -j check TLS_BACKEND=s2n                     # s2n | openssl | gnutls | mbedtls | awslc
 make -j PROFILE=release check TLS_BACKEND=awslc   # -O2 -DNDEBUG release build + tests
+make -j analyze TLS_BACKEND=s2n                   # GCC 16 -fanalyzer (-O2 -Werror; add LTO=1 for cross-TU IPA)
 
 nix develop .#clang
 make -j SANITIZE=address,undefined check TLS_BACKEND=s2n

@@ -280,6 +280,37 @@
           inherit formatter;
           checks = {
             tracy = basePackage.tracy;
+            gcc-analyzer =
+              pkgs.runCommandWith
+                {
+                  name = "kettles-gcc-analyzer";
+                  stdenv = toolchains.gcc;
+                  derivationArgs = {
+                    strictDeps = true;
+                    nativeBuildInputs = [
+                      pkgs.pkg-config
+                    ];
+                    buildInputs = tlsCandidateInputs ++ [ tracyPkgs.tracy-client ];
+                    hardeningDisable = [ "all" ];
+                    __structuredAttrs = true;
+                  };
+                }
+                ''
+                  cp -R --no-preserve=mode ${analysisSources} work
+                  cd work
+                  export AR="${toolchains.gcc.cc.cc}/bin/${toolchains.gcc.cc.targetPrefix}gcc-ar" \
+                    NM="${toolchains.gcc.cc.cc}/bin/${toolchains.gcc.cc.targetPrefix}gcc-nm" \
+                    RANLIB="${toolchains.gcc.cc.cc}/bin/${toolchains.gcc.cc.targetPrefix}gcc-ranlib"
+
+                  make -j"$NIX_BUILD_CORES" CACHE=0 TLS_BACKEND=s2n analyze
+                  make -j"$NIX_BUILD_CORES" CACHE=0 TLS_BACKEND=s2n TRACY=1 analyze
+                  make -j"$NIX_BUILD_CORES" CACHE=0 TLS_BACKEND=s2n LTO=1 analyze
+                  for b in openssl gnutls mbedtls awslc; do
+                    make -j"$NIX_BUILD_CORES" CACHE=0 TOOLCHAIN=gcc PROFILE=release ANALYZE=1 WERROR=1 \
+                      TLS_BACKEND="$b" "build/gcc-''${b}-release-analyze/backends/tls_''${b}.o"
+                  done
+                  touch "$out"
+                '';
             sanitizers-and-tidy =
               pkgs.runCommandWith
                 {

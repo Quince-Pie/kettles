@@ -4,12 +4,14 @@
 #   make                          debug build           -> build/<toolchain>-debug/$(NAME)
 #   make PROFILE=release          optimised build       -> build/<toolchain>-release/$(NAME)
 #   make PROFILE=release TRACY=1  Tracy-instrumented    -> build/<toolchain>-release-tracy/$(NAME)
-#   make PROFILE=release LTO=1    full LTO + GCC cache  -> build/<toolchain>-release-lto/$(NAME)
-#   make PROFILE=release LTO=thin Clang ThinLTO + cache -> build/<toolchain>-release-lto-thin/$(NAME)
+#   make PROFILE=release LTO=1    full LTO + GCC cache  -> build/<toolchain>-<backend>-release-lto/$(NAME)
+#   make PROFILE=release LTO=thin Clang ThinLTO + cache -> build/<toolchain>-<backend>-release-lto-thin/$(NAME)
+#   make ANALYZE=1                GCC -fanalyzer build  -> build/<toolchain>-<backend>-<profile>-analyze/$(NAME)
 #   make PKGS="zlib"              pkg-config deps       -> -isystem + libs
 #   make SANITIZE=address,undefined
 #   make CACHE=0                  bypass ccache / LTO caches (default: CACHE=auto)
 #   make check                    build and run tests/ in parallel
+#   make analyze                  run GCC -fanalyzer (-O2 -Werror) across src/ + tests/
 #   make compile_commands.json    self-contained clangd database (src/ + tests/)
 #   make tidy                     run clang-tidy across src/ and tests/
 #   make install prefix=$HOME/.local
@@ -30,6 +32,8 @@ TLS_BACKEND ?= s2n
 PROFILE     ?= debug
 TRACY       ?= 0
 LTO         ?= 0
+ANALYZE     ?= 0
+WERROR      ?= 0
 SANITIZE    ?=
 CACHE       ?= auto
 PKGS        ?=
@@ -83,6 +87,12 @@ endif
 ifeq ($(filter $(LTO),0 1 thin),)
   $(error LTO must be 0, 1, or thin, not '$(LTO)')
 endif
+ifeq ($(filter $(ANALYZE),0 1),)
+  $(error ANALYZE must be 0 or 1, not '$(ANALYZE)')
+endif
+ifeq ($(filter $(WERROR),0 1),)
+  $(error WERROR must be 0 or 1, not '$(WERROR)')
+endif
 ifeq ($(filter $(CACHE),auto 0 1),)
   $(error CACHE must be auto, 0, or 1, not '$(CACHE)')
 endif
@@ -101,7 +111,7 @@ bt_wrap   := $(if $(nix_sup),$(firstword $(file < $(nix_sup)/propagated-build-in
 
 # Separate output tree per configuration so switching never clobbers another.
 comma    := ,
-builddir := build/$(TOOLCHAIN)-$(TLS_BACKEND)-$(PROFILE)$(if $(filter 1,$(TRACY)),-tracy)$(if $(filter 1,$(LTO)),-lto)$(if $(filter thin,$(LTO)),-lto-thin)$(if $(SANITIZE),-$(subst $(comma),-,$(SANITIZE)))
+builddir := build/$(TOOLCHAIN)-$(TLS_BACKEND)-$(PROFILE)$(if $(filter 1,$(TRACY)),-tracy)$(if $(filter 1,$(LTO)),-lto)$(if $(filter thin,$(LTO)),-lto-thin)$(if $(filter 1,$(ANALYZE)),-analyze)$(if $(SANITIZE),-$(subst $(comma),-,$(SANITIZE)))
 
 # ---- flags -------------------------------------------------------------------
 # Project flags stay in lowercase variables; user CPPFLAGS, CFLAGS, LDFLAGS and
@@ -117,6 +127,7 @@ warnings := -Wall -Wextra -Wpedantic -Wformat=2 -Wformat-signedness -Wshadow \
 warnings.gcc := -Wlogical-op -Wduplicated-cond -Wduplicated-branches \
                 -Wtrampolines -Wbidi-chars=any,ucn -Wjump-misses-init \
                 -Walloc-zero -Wshift-overflow=2 -Wstringop-overflow=4
+analyzer.gcc := -fanalyzer
 
 opt.debug   := -O0 -g3
 opt.release := -O2 -g
@@ -181,6 +192,9 @@ ifneq ($(active_goals),)
         $(error LTO=1 with GCC + ld.lld is unsupported (ld.lld ignores GCC GIMPLE LTO plugins); use gcc, gcc-mold, gcc-wild, or clang)
       endif
       link_cflags += -flto=auto
+      ifeq ($(ANALYZE),1)
+        ldflags += $(analyzer.gcc)$(if $(filter 1,$(WERROR)), -Werror)
+      endif
       ifneq ($(and $(is_gcc),$(filter-out 0,$(CACHE))),)
         lto_cache_dir := $(builddir)/.lto-cache
         ldflags += -flto-partition=cache -flto-incremental=$(lto_cache_dir)
@@ -202,6 +216,12 @@ ifneq ($(active_goals),)
       endif
     endif
   endif
+
+  ifeq ($(ANALYZE),1)
+    ifeq ($(is_gcc),)
+      $(error ANALYZE=1 requires GCC (-fanalyzer); enter a gcc shell or pass CC=gcc)
+    endif
+  endif
 endif
 
 ifneq ($(SANITIZE),)
@@ -219,7 +239,7 @@ endif
 
 cppflags      += $(CPPFLAGS)
 cflags_base   := -std=c23 $(warnings) $(link_cflags) $(extra_cflags)
-cflags        := $(cflags_base) $(if $(is_gcc),$(warnings.gcc)) $(CFLAGS)
+cflags        := $(cflags_base) $(if $(is_gcc),$(warnings.gcc)) $(if $(filter 1,$(ANALYZE)),$(analyzer.gcc)) $(if $(filter 1,$(WERROR)),-Werror) $(CFLAGS)
 cflags_compdb := $(cflags_base) $(CFLAGS)
 ldflags       += $(LDFLAGS)
 ldlibs        += $(LDLIBS)
@@ -304,7 +324,7 @@ define link_bin
   mv -f "$$tmp" "$@"
 endef
 
-.PHONY: all check compdb tidy install uninstall clean FORCE $(test_runs)
+.PHONY: all check analyze compdb tidy install uninstall clean FORCE $(test_runs)
 all: $(bin)
 compdb: compile_commands.json
 FORCE:
@@ -417,6 +437,16 @@ compile_commands.json: FORCE
     exit 0; \
   }' "$$@" --COMPDB-FILES-- $(srcs) $(test_srcs) > "$$tmp"; \
   if ! cmp -s "$$tmp" "$@" 2>/dev/null; then mv -f "$$tmp" "$@"; fi
+
+ifeq ($(ANALYZE),1)
+analyze: $(bin) $(test_bins)
+else
+analyze:
+> +@$(MAKE) --no-print-directory ANALYZE=1 \
+    WERROR=$(if $(filter command line environment,$(origin WERROR)),$(WERROR),1) \
+    PROFILE=$(if $(filter command line environment,$(origin PROFILE)),$(PROFILE),release) \
+    analyze
+endif
 
 tidy: compile_commands.json
 > $(CLANG_TIDY) --warnings-as-errors='*' --quiet -p . $(srcs) $(test_srcs)
